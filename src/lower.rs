@@ -40,7 +40,88 @@ pub fn lower(text: &str) -> String {
         }
     });
     let text = lower_zero_divisor_traps(&text).into_owned();
-    lower_word_masks(&lower_doubled_words(&lower_carry_masks(&text)))
+    lower_vectors(&lower_word_masks(&lower_doubled_words(&lower_carry_masks(&text))))
+}
+
+const VECTOR_DEREF: &str = "*(uint128_u *)(";
+const LVX_MASK: &str = " & 0xfffffff0";
+
+fn top_level_args(inner: &str) -> Vec<&str> {
+    let (mut args, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    for (i, b) in inner.bytes().enumerate() {
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(inner[start..].trim());
+    args
+}
+
+fn rewrite_calls(text: &str, name: &str, rewrite: impl Fn(&[&str]) -> Option<String>) -> String {
+    let needle = format!("{name}(");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = 0;
+    let mut from = 0;
+    while let Some(found) = text[from..].find(&needle) {
+        let at = from + found;
+        from = at + needle.len();
+        if at > 0 && is_word(text.as_bytes()[at - 1]) {
+            continue;
+        }
+        let open = at + name.len();
+        let Some(close) = matching(text.as_bytes(), open) else { continue };
+        let Some(new) = rewrite(&top_level_args(&text[open + 1..close])) else { continue };
+        out.push_str(&text[rest..at]);
+        out.push_str(&new);
+        rest = close + 1;
+        from = rest;
+    }
+    out.push_str(&text[rest..]);
+    out
+}
+
+fn lvx_address(deref: &str) -> Option<&str> {
+    let inner = deref.strip_prefix(VECTOR_DEREF)?.strip_suffix(')')?;
+    let address = inner.strip_suffix(LVX_MASK)?;
+    (matching(deref.as_bytes(), VECTOR_DEREF.len() - 1) == Some(deref.len() - 1)).then_some(address)
+}
+
+fn lower_vectors(text: &str) -> String {
+    if !text.contains("uint128") {
+        return text.to_string();
+    }
+    let text = rewrite_calls(text, "shl128", |args| {
+        let [load, shift] = args else { return None };
+        let address = lvx_address(load)?;
+        let offset = shift.strip_prefix("(uint128_t)(")?.strip_suffix(" & 0xf) << 3")?;
+        (offset == address).then(|| format!("__lvlx((void *)({address}), 0)"))
+    });
+    let text = rewrite_calls(&text, "v_shuffle32x4", |args| {
+        let [a, b, lanes @ ..] = args else { return None };
+        let lane: u32 = lanes.first()?.parse().ok()?;
+        (a == b && lanes.len() == 4 && lane < 4 && lanes.iter().all(|l| *l == lanes[0]))
+            .then(|| format!("__vspltw({a}, {})", 3 - lane))
+    });
+    let mut out = String::with_capacity(text.len());
+    let mut rest = 0;
+    let mut from = 0;
+    while let Some(found) = text[from..].find(VECTOR_DEREF) {
+        let open = from + found + VECTOR_DEREF.len() - 1;
+        from = open + 1;
+        let Some(close) = matching(text.as_bytes(), open) else { continue };
+        if text[open + 1..close].ends_with(LVX_MASK) {
+            out.push_str(&text[rest..close - LVX_MASK.len()]);
+            rest = close;
+        }
+    }
+    out.push_str(&text[rest..]);
+    out
 }
 
 const DOUBLED: &str = "(((uint64_t)";
@@ -1056,6 +1137,29 @@ fn wide_args(text: &str) -> String {
     format!("{}{}", &text[..body], NARROW_ARG.replace_all(&text[body..], "$1"))
 }
 
+static NARROW_PARAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([(,] ?)(u?int(?:8|16)_t) (a\d+)\b").unwrap());
+
+fn widen_params(text: &str) -> String {
+    let body = body_start(text);
+    let head = &text[..body];
+    let signature = head.trim_end_matches(['{', '\n']).rfind('\n').map_or(0, |i| i + 1);
+    let mut casts = Vec::new();
+    let line = NARROW_PARAM.replace_all(&head[signature..], |c: &Captures| {
+        casts.push((c[3].to_string(), c[2].to_string()));
+        format!("{}uint32_t {}", &c[1], &c[3])
+    });
+    if casts.is_empty() {
+        return text.to_string();
+    }
+    let mut rest = text[body..].to_string();
+    for (name, ty) in casts {
+        let word = Regex::new(&format!(r"\b{}\b", regex::escape(&name))).unwrap();
+        rest = word.replace_all(&rest, format!("(({ty}){name})").as_str()).into_owned();
+    }
+    format!("{}{line}{rest}", &head[..signature])
+}
+
 fn swap(text: &str, site: usize) -> String {
     let Some(&(ls, le, rs, re)) = swaps(text).get(site) else { return text.to_string() };
     format!("{}{}{}{}{}", &text[..ls], &text[rs..re], &text[le..rs], &text[ls..le], &text[re..])
@@ -1706,11 +1810,17 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 26] = [
+const ORDER: [&str; 32] = [
     "shadow-param",
     "entry-params",
     "stack-params",
     "wide-args",
+    "widen-params",
+    "copy-struct",
+    "counted",
+    "counted-u",
+    "upcount",
+    "upcount-all",
     "narrow",
     "float",
     "signed",
@@ -1765,6 +1875,12 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "stack-params" => stack_params(&text),
             "entry-params" => entry_params(&text),
             "wide-args" => wide_args(&text),
+            "widen-params" => widen_params(&text),
+            "copy-struct" => crate::loops::copy_structs(&text),
+            "counted" => crate::loops::counted(&text, false),
+            "counted-u" => crate::loops::counted(&text, true),
+            "upcount" => crate::loops::upcount(&text, false),
+            "upcount-all" => crate::loops::upcount(&text, true),
             other if other.starts_with("scmp@") => match other[5..].parse() {
                 Ok(site) => cast_compare(&text, site, "int32_t"),
                 Err(_) => bail!("bad compare site {other:?}"),
@@ -1840,7 +1956,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Err(_) => bail!("bad type site {other:?}"),
             },
             other => bail!(
-                "unknown seed variant {other:?} (known: prototypes, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME)"
+                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME)"
             ),
         };
     }
@@ -1874,6 +1990,34 @@ mod tests {
         assert_eq!(
             lower("    x = ((((uint64_t)v31 << 32) | v31) & 8) | y;\n"),
             "    x = ((v31 & 0x8)) | y;\n"
+        );
+    }
+
+    #[test]
+    fn narrow_params_widen_with_casts() {
+        assert_eq!(
+            widen_params("int f(void *a1, uint8_t a2, int16_t a3)\n{\n    if (a2 != 0) {\n        g(a1, a3, a2);\n    }\n}\n"),
+            "int f(void *a1, uint32_t a2, uint32_t a3)\n{\n    if (((uint8_t)a2) != 0) {\n        g(a1, ((int16_t)a3), ((uint8_t)a2));\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn vector_idioms_become_intrinsics() {
+        assert_eq!(
+            lower("    v1 = shl128(*(uint128_u *)(v30 & 0xfffffff0), (uint128_t)(v30 & 0xf) << 3);\n"),
+            "    v1 = __lvlx((void *)(v30), 0);\n"
+        );
+        assert_eq!(
+            lower("    v2 = v_fmul32x4(v_shuffle32x4(v4, v4, 3, 3, 3, 3), v_shuffle32x4(v5, v5, 0, 0, 0, 0));\n    v3 = (uint128_t)0;\n"),
+            "    v2 = v_fmul32x4(__vspltw(v4, 0), __vspltw(v5, 3));\n    v3 = (uint128_t)0;\n"
+        );
+        assert_eq!(
+            lower("    *(uint128_u *)((v2 + 16) & 0xfffffff0) = *(uint128_u *)(a1 & 0xfffffff0);\n"),
+            "    *(uint128_u *)((v2 + 16)) = *(uint128_u *)(a1);\n"
+        );
+        assert_eq!(
+            lower("    v1 = shl128(*(uint128_u *)(v30 & 0xfffffff0), (uint128_t)(v31 & 0xf) << 3);\n    x = v_shuffle32x4(v55, v55, 2, 3, 2, 3);\n"),
+            "    v1 = shl128(*(uint128_u *)(v30), (uint128_t)(v31 & 0xf) << 3);\n    x = v_shuffle32x4(v55, v55, 2, 3, 2, 3);\n"
         );
     }
 

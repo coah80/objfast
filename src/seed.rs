@@ -644,14 +644,30 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         Ok(())
     })?;
     let mut results = results.into_inner().unwrap();
+    let old = std::fs::read_to_string(project.seed_work.join("results.tsv")).unwrap_or_default();
+    let mut earlier: HashMap<&str, (&str, &str)> = HashMap::new();
+    for line in old.lines() {
+        let mut cols = line.splitn(3, '\t');
+        if let (Some(name), Some(status)) = (cols.next(), cols.next()) {
+            earlier.insert(name, (status, cols.next().unwrap_or("")));
+        }
+    }
     let mut kept = String::new();
-    if !from.is_empty() {
-        let done: HashSet<&str> = results.iter().map(|(name, _, _)| name.as_str()).collect();
-        let old = std::fs::read_to_string(project.seed_work.join("results.tsv")).unwrap_or_default();
-        for line in old.lines() {
-            if !line.split('\t').next().is_some_and(|name| done.contains(name)) {
-                kept.push_str(line);
-                kept.push('\n');
+    let done: HashSet<String> = results.iter().map(|(name, _, _)| name.clone()).collect();
+    for line in old.lines() {
+        let mut cols = line.split('\t');
+        let (name, status) = (cols.next().unwrap_or(""), cols.next().unwrap_or(""));
+        let stale = status != "match" && project.matched_source(name).is_some();
+        if !done.contains(name) && !stale {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    for (name, status, info) in results.iter_mut() {
+        if let Some((was, was_info)) = earlier.get(name.as_str()).filter(|(was, _)| *was != "noseed") {
+            if *status == "noseed" {
+                *status = STATUSES.iter().find(|s| *s == was).copied().unwrap_or("diff");
+                *info = was_info.to_string();
             }
         }
     }
@@ -815,6 +831,8 @@ fn load_resume(project: &Project, path: &Path) -> Result<HashMap<String, (usize,
     Ok(out)
 }
 
+const STATUSES: [&str; 4] = ["match", "diff", "error", "noseed"];
+
 fn seed_batch(
     project: &Project,
     translator: &Translator,
@@ -870,6 +888,10 @@ fn seed_batch(
             else {
                 continue;
             };
+            for other in (0..project.variants.len()).filter(|f| *f != best.flags) {
+                let transforms = best.transforms.clone();
+                by_flags.entry(other).or_default().push(Attempt { job: j, transforms });
+            }
             let mut moves: Vec<String> = Vec::new();
             for m in round_moves {
                 if m == "sites" {

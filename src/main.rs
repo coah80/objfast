@@ -3,6 +3,7 @@ use std::io::Write as _;
 mod carve;
 mod diff;
 mod lower;
+mod loops;
 mod manifest;
 mod project;
 mod queue;
