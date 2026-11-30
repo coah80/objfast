@@ -240,6 +240,14 @@ fn aliases(d: &[u8]) -> crate::carve::Names {
     names
 }
 
+fn is_code(d: &[u8], h: &Header, number: i32) -> bool {
+    let Ok(number) = usize::try_from(number) else { return false };
+    if number < 1 || number > h.sections {
+        return false;
+    }
+    u32_at(d, h.first_section + (number - 1) * 40 + 36).is_some_and(|flags| flags & 0x20 != 0)
+}
+
 pub fn folded(d: &[u8]) -> Vec<(String, String)> {
     let Some(h) = header(d) else { return Vec::new() };
     let Some(syms) = symbols(d, &h) else { return Vec::new() };
@@ -248,7 +256,9 @@ pub fn folded(d: &[u8]) -> Vec<(String, String)> {
         .map(|(from, to)| {
             (String::from_utf8_lossy(&from).into_owned(), String::from_utf8_lossy(&to).into_owned())
         })
-        .filter(|(from, _)| syms.iter().flatten().any(|s| &s.name == from && s.section >= 1))
+        .filter(|(from, _)| {
+            syms.iter().flatten().any(|s| &s.name == from && is_code(d, &h, s.section))
+        })
         .collect();
     out.sort();
     out
