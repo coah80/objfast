@@ -98,7 +98,7 @@ pub fn diff(
         bail!("{symbol} was not paired with a base symbol");
     }
     let percent = ldiff.match_percent.unwrap_or(0.0);
-    let rows = ldiff.instruction_rows.len();
+    let rows = ldiff.instruction_rows.len().min(rdiff.instruction_rows.len());
     let changed: Vec<usize> = (0..rows)
         .filter(|&i| ldiff.instruction_rows[i].kind != InstructionDiffKind::None)
         .collect();
@@ -201,10 +201,16 @@ fn verify_one(
     Ok(None)
 }
 
-pub fn verify_carve(big: &Path, dir: &Path) -> Result<(usize, Vec<String>)> {
+pub fn verify_carve(
+    big: &Path,
+    dir: &Path,
+    names: Option<&crate::carve::Names>,
+) -> Result<(usize, Vec<String>)> {
     let entries = crate::manifest::read(dir)?;
     let config = config();
-    let big_obj = load(big, DiffSide::Target)?;
+    let data = crate::carve::read_target(big, names)?;
+    let big_obj = read::parse(&data, &config, DiffSide::Target)
+        .with_context(|| format!("reading {}", big.display()))?;
     let shared = Shared(&big_obj);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bad = std::sync::Mutex::new(Vec::new());

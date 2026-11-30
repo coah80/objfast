@@ -287,8 +287,72 @@ fn carve_section(
     out
 }
 
-pub fn carve(input: &Path, out_dir: &Path) -> Result<usize> {
+pub type Names = HashMap<Vec<u8>, Vec<u8>>;
+
+pub fn load_names(path: &Path) -> Result<Names> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut names = HashMap::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((old, new)) = line.split_once('\t') else {
+            bail!("{}:{}: expected OLD<tab>NEW", path.display(), n + 1);
+        };
+        names.insert(old.as_bytes().to_vec(), new.as_bytes().to_vec());
+    }
+    Ok(names)
+}
+
+pub fn read_target(input: &Path, names: Option<&Names>) -> Result<Vec<u8>> {
     let data = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+    match names {
+        Some(names) if !names.is_empty() => rename(&data, names),
+        _ => Ok(data),
+    }
+}
+
+fn rename(data: &[u8], names: &Names) -> Result<Vec<u8>> {
+    if data.len() < 20 {
+        bail!("too short for COFF");
+    }
+    let symptr = u32_at(data, 8) as usize;
+    let nsym = u32_at(data, 12) as usize;
+    let table = symptr + 18 * nsym;
+    if table + 4 > data.len() {
+        bail!("symbol table runs past the end of the file");
+    }
+    let size = u32_at(data, table) as usize;
+    let strings_end = (table + size).min(data.len());
+    let mut strings = data[table..strings_end].to_vec();
+    let mut out = data[..table].to_vec();
+    let mut i = 0;
+    while i < nsym {
+        let o = symptr + 18 * i;
+        let name = read_name(&data[o..o + 8], &data[table..strings_end]);
+        if let Some(new) = names.get(&name) {
+            let mut raw = [0u8; 8];
+            if new.len() <= 8 {
+                raw[..new.len()].copy_from_slice(new);
+            } else {
+                raw[4..].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+                strings.extend_from_slice(new);
+                strings.push(0);
+            }
+            out[o..o + 8].copy_from_slice(&raw);
+        }
+        i += 1 + data[o + 17] as usize;
+    }
+    let total = strings.len() as u32;
+    strings[..4].copy_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&strings);
+    out.extend_from_slice(&data[strings_end..]);
+    Ok(out)
+}
+
+pub fn carve(input: &Path, out_dir: &Path, names: Option<&Names>) -> Result<usize> {
+    let data = read_target(input, names)?;
     let coff = parse(&data)?;
     std::fs::create_dir_all(out_dir)?;
     let mut defined: HashMap<i32, Vec<usize>> = HashMap::new();

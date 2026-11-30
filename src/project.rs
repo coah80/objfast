@@ -12,6 +12,7 @@ use crate::diff::{self, Options};
 pub struct Project {
     pub root: PathBuf,
     compile: Vec<String>,
+    compile_batch: Vec<String>,
     env: Vec<(String, String)>,
     flags: Vec<String>,
     overrides: HashMap<String, Vec<String>>,
@@ -19,6 +20,7 @@ pub struct Project {
     out: PathBuf,
     pub src: PathBuf,
     pub matched: PathBuf,
+    pub variants: Vec<(PathBuf, Vec<String>)>,
     tmp: PathBuf,
     progress: PathBuf,
     pub claims: PathBuf,
@@ -26,6 +28,12 @@ pub struct Project {
     pub symbols: Option<PathBuf>,
     pub seed_header: Option<String>,
     pub seed_work: PathBuf,
+    pub seed_variants: Vec<Vec<String>>,
+    pub seed_moves: Vec<String>,
+    pub seed_rounds: usize,
+    pub seed_site_min: f32,
+    pub seed_site_limit: usize,
+    pub seed_move_limit: usize,
 }
 
 fn find_root() -> Result<PathBuf> {
@@ -80,14 +88,24 @@ impl Project {
             })
             .unwrap_or_default();
         let src = path("src", Some("src"))?;
+        let flags = strings(&v["flags"]);
+        let matched = v["matched"].as_str().map_or_else(|| src.join("fn"), |s| root.join(s));
+        let mut variants = vec![(matched.clone(), flags.clone())];
+        if let Some(map) = v["dirs"].as_object() {
+            for (dir, dir_flags) in map {
+                variants.push((root.join(dir), strings(dir_flags)));
+            }
+        }
         Ok(Project {
             compile,
+            compile_batch: strings(&v["compile_batch"]),
             env,
-            flags: strings(&v["flags"]),
+            flags,
+            variants,
             overrides,
             targets: path("targets", None)?,
             out: path("out", Some("build/objfast/obj"))?,
-            matched: v["matched"].as_str().map_or_else(|| src.join("fn"), |s| root.join(s)),
+            matched,
             src,
             tmp: path("tmp", Some("build/objfast/tmp"))?,
             progress: path("progress", Some("build/objfast/progress.json"))?,
@@ -96,8 +114,21 @@ impl Project {
             symbols: optional("symbols"),
             seed_header: v["seed_header"].as_str().map(String::from),
             seed_work: path("seed_work", Some("build/objfast/seed"))?,
+            seed_variants: match v["seed_variants"].as_array() {
+                Some(list) => list.iter().map(strings).collect(),
+                None => vec![Vec::new()],
+            },
+            seed_moves: strings(&v["seed_moves"]),
+            seed_rounds: v["seed_rounds"].as_u64().map_or(2, |n| n as usize),
+            seed_site_min: v["seed_site_min"].as_f64().map_or(0.0, |n| n as f32),
+            seed_site_limit: v["seed_site_limit"].as_u64().map_or(48, |n| n as usize),
+            seed_move_limit: v["seed_move_limit"].as_u64().map_or(64, |n| n as usize),
             root,
         })
+    }
+
+    pub fn matched_source(&self, name: &str) -> Option<PathBuf> {
+        self.variants.iter().map(|(dir, _)| dir.join(format!("{name}.c"))).find(|p| p.is_file())
     }
 
     fn relative(&self, p: &Path) -> Result<String> {
@@ -113,28 +144,44 @@ impl Project {
         src: &Path,
         worker: usize,
     ) -> Result<std::result::Result<PathBuf, String>> {
+        self.compile_with(src, worker, None)
+    }
+
+    fn flags_for(&self, src: &Path, flags: Option<&[String]>) -> Result<Vec<String>> {
         let stem =
             src.file_stem().and_then(|s| s.to_str()).ok_or_else(|| anyhow!("bad source name"))?;
-        std::fs::create_dir_all(&self.out)?;
-        let obj = self.out.join(format!("{stem}.obj"));
-        let tmp = self.tmp.join(format!("{}-{worker}", std::process::id()));
-        std::fs::create_dir_all(&tmp)?;
-        let _ = std::fs::remove_file(&obj);
-        let flags = self.overrides.get(stem).unwrap_or(&self.flags);
-        let (obj_rel, src_rel, tmp_rel) =
-            (self.relative(&obj)?, self.relative(src)?, self.relative(&tmp)?);
-        let fill = |arg: &str| {
-            arg.replace("{obj}", &obj_rel).replace("{src}", &src_rel).replace("{tmp}", &tmp_rel)
-        };
+        let absolute =
+            if src.is_absolute() { src.to_path_buf() } else { std::env::current_dir()?.join(src) };
+        let by_dir = self
+            .variants
+            .iter()
+            .skip(1)
+            .filter(|(dir, _)| absolute.starts_with(dir))
+            .max_by_key(|(dir, _)| dir.components().count())
+            .map(|(_, f)| f);
+        Ok(flags
+            .or_else(|| self.overrides.get(stem).map(Vec::as_slice))
+            .or(by_dir.map(Vec::as_slice))
+            .unwrap_or(&self.flags)
+            .to_vec())
+    }
+
+    fn run_compiler(
+        &self,
+        template: &[String],
+        flags: &[String],
+        fill: impl Fn(&str) -> String,
+        srcs: &[String],
+    ) -> Result<std::process::Output> {
         let mut args: Vec<String> = Vec::new();
-        for arg in &self.compile[1..] {
-            if arg == "{flags}" {
-                args.extend(flags.iter().map(|f| fill(f)));
-            } else {
-                args.push(fill(arg));
+        for arg in &template[1..] {
+            match arg.as_str() {
+                "{flags}" => args.extend(flags.iter().map(|f| fill(f))),
+                "{srcs}" => args.extend(srcs.iter().cloned()),
+                _ => args.push(fill(arg)),
             }
         }
-        let program = &self.compile[0];
+        let program = &template[0];
         let program = if program.contains('/') && !program.starts_with('/') {
             self.root.join(program)
         } else {
@@ -145,22 +192,90 @@ impl Project {
         for (k, val) in &self.env {
             command.env(k, fill(val));
         }
-        let output = command.output().context("running the compiler")?;
+        command.output().context("running the compiler")
+    }
+
+    pub fn compile_with(
+        &self,
+        src: &Path,
+        worker: usize,
+        flags: Option<&[String]>,
+    ) -> Result<std::result::Result<PathBuf, String>> {
+        let stem =
+            src.file_stem().and_then(|s| s.to_str()).ok_or_else(|| anyhow!("bad source name"))?;
+        std::fs::create_dir_all(&self.out)?;
+        let obj = self.out.join(format!("{stem}.obj"));
+        let tmp = self.tmp.join(format!("{}-{worker}", std::process::id()));
+        std::fs::create_dir_all(&tmp)?;
+        let _ = std::fs::remove_file(&obj);
+        let flags = self.flags_for(src, flags)?;
+        let (obj_rel, src_rel, tmp_rel) =
+            (self.relative(&obj)?, self.relative(src)?, self.relative(&tmp)?);
+        let fill = |arg: &str| {
+            arg.replace("{obj}", &obj_rel).replace("{src}", &src_rel).replace("{tmp}", &tmp_rel)
+        };
+        let output = self.run_compiler(&self.compile, &flags, fill, &[])?;
         let _ = std::fs::remove_dir_all(&tmp);
         if output.status.success() && obj.is_file() {
             return Ok(Ok(obj));
         }
-        let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
-        log.push_str(&String::from_utf8_lossy(&output.stderr));
-        let log: String = log
-            .lines()
-            .filter(|l| {
-                !l.trim().is_empty()
-                    && l.trim() != src.file_name().and_then(|n| n.to_str()).unwrap_or("")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(Err(log))
+        Ok(Err(compiler_log(&output, src)))
+    }
+
+    pub fn compile_many(
+        &self,
+        srcs: &[PathBuf],
+        out: &Path,
+        worker: usize,
+        flags: &[String],
+    ) -> Result<Vec<std::result::Result<PathBuf, String>>> {
+        if self.compile_batch.is_empty() {
+            return srcs.iter().map(|src| self.compile_with(src, worker, Some(flags))).collect();
+        }
+        std::fs::create_dir_all(out)?;
+        let mut results: Vec<Option<std::result::Result<PathBuf, String>>> = vec![None; srcs.len()];
+        let mut pending: Vec<usize> = (0..srcs.len()).collect();
+        while !pending.is_empty() {
+            let batch: Vec<&PathBuf> = pending.iter().map(|&i| &srcs[i]).collect();
+            let objs: Vec<PathBuf> = batch
+                .iter()
+                .map(|src| {
+                    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+                    out.join(format!("{stem}.obj"))
+                })
+                .collect();
+            for obj in &objs {
+                let _ = std::fs::remove_file(obj);
+            }
+            let tmp = self.tmp.join(format!("{}-{worker}", std::process::id()));
+            std::fs::create_dir_all(&tmp)?;
+            let (out_rel, tmp_rel) = (self.relative(out)?, self.relative(&tmp)?);
+            let rel: Vec<String> = batch.iter().map(|s| self.relative(s)).collect::<Result<_>>()?;
+            let fill = |arg: &str| arg.replace("{out}", &out_rel).replace("{tmp}", &tmp_rel);
+            let output = self.run_compiler(&self.compile_batch, flags, fill, &rel)?;
+            let _ = std::fs::remove_dir_all(&tmp);
+            let mut retry = Vec::new();
+            let mut failed_alone = false;
+            for (k, &i) in pending.iter().enumerate() {
+                if objs[k].is_file() {
+                    results[i] = Some(Ok(objs[k].clone()));
+                } else if let Some(log) = own_log(&output, &srcs[i]) {
+                    results[i] = Some(Err(log));
+                    failed_alone = true;
+                } else if pending.len() == 1 {
+                    results[i] = Some(Err(compiler_log(&output, &srcs[i])));
+                } else {
+                    retry.push(i);
+                }
+            }
+            if !failed_alone && retry.len() == pending.len() {
+                for i in retry.drain(..) {
+                    results[i] = Some(self.compile_with(&srcs[i], worker, Some(flags))?);
+                }
+            }
+            pending = retry;
+        }
+        Ok(results.into_iter().map(|r| r.unwrap_or_else(|| Err(String::new()))).collect())
     }
 
     fn functions_in(&self, obj: &Path) -> Result<Vec<String>> {
@@ -180,11 +295,34 @@ impl Project {
     }
 }
 
+fn own_log(output: &std::process::Output, src: &Path) -> Option<String> {
+    let name = src.file_name().and_then(|n| n.to_str())?;
+    let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.push_str(&String::from_utf8_lossy(&output.stderr));
+    let own: Vec<&str> = log.lines().filter(|l| l.trim() != name && l.contains(name)).collect();
+    let failed = own.iter().any(|l| l.contains(" error ") || l.contains(": error"));
+    failed.then(|| own.join("\n"))
+}
+
+fn compiler_log(output: &std::process::Output, src: &Path) -> String {
+    let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.push_str(&String::from_utf8_lossy(&output.stderr));
+    let lines: Vec<&str> =
+        log.lines().filter(|l| !l.trim().is_empty() && l.trim() != name).collect();
+    let own: Vec<&str> = lines.iter().copied().filter(|l| l.contains(name)).collect();
+    if own.is_empty() { lines.join("\n") } else { own.join("\n") }
+}
+
 fn check(project: &Project, args: &[String]) -> Result<i32> {
     let (pos, opts, extra) = crate::options(args);
     let Some(src) = pos.first() else { bail!("check needs a source file") };
     let src = PathBuf::from(src);
-    let obj = match project.compile(&src, 0)? {
+    let flags: Option<Vec<String>> = extra
+        .iter()
+        .find(|(k, _)| k == "flags")
+        .map(|(_, v)| v.as_deref().unwrap_or("").split_whitespace().map(String::from).collect());
+    let obj = match project.compile_with(&src, 0, flags.as_deref())? {
         Ok(obj) => obj,
         Err(log) => {
             crate::emit(&format!("COMPILE ERROR {}\n{log}\n", src.display()));

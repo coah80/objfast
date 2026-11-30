@@ -1,0 +1,1269 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use anyhow::{Result, bail};
+use regex::{Captures, Regex};
+
+static FLOAT_TO_INT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"f(?:32|64)_unordered\(([A-Za-z_]\w*), ([A-Za-z_]\w*)\) \? 0x80000000(?:00000000)? : f(?:32|64)_to_i(32|64)_trunc_sat\(([A-Za-z_]\w*)\)",
+    )
+    .unwrap()
+});
+
+static ZERO_DIVISOR_TRAP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^[ \t]*if \(([A-Za-z_]\w*)\) __trap\("other"\);[ \t]*\n"#).unwrap()
+});
+
+const COND: &str = r"[^()]*(?:\([^()]*(?:\([^()]*\)[^()]*)*\)[^()]*)*";
+
+static CARRY_MASK_AND: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"\(~(\w+) \+ (\w+) \+ \(({COND})\)\) & ")).unwrap());
+static AND_CARRY_MASK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r" & \(~(\w+) \+ (\w+) \+ \(({COND})\)\)")).unwrap());
+static CARRY_MASK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"~(\w+) \+ (\w+) \+ ").unwrap());
+
+static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
+
+pub fn lower(text: &str) -> String {
+    let text = FLOAT_TO_INT.replace_all(text, |c: &Captures| {
+        if c[1] == c[2] && c[1] == c[4] {
+            format!("(uint{w}_t)(int{w}_t)({x})", w = &c[3], x = &c[1])
+        } else {
+            c[0].to_string()
+        }
+    });
+    let text = lower_zero_divisor_traps(&text).into_owned();
+    lower_word_masks(&lower_doubled_words(&lower_carry_masks(&text)))
+}
+
+const DOUBLED: &str = "(((uint64_t)";
+const DOUBLED_SHIFT: &str = " << 32) | ";
+
+static HIGH_ONES_MASK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(uint64_t\)([\w>.-]+) & 0xffffffff([0-9a-f]{8})\b").unwrap());
+
+fn lower_doubled_words(text: &str) -> String {
+    let mut text = text.to_string();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(DOUBLED) {
+        let start = from + found;
+        from = start + 1;
+        let bytes = text.as_bytes();
+        let first = start + DOUBLED.len();
+        let Some(first_end) = scan_right(bytes, first, &text) else { continue };
+        if !text[first_end..].starts_with(DOUBLED_SHIFT) {
+            continue;
+        }
+        let second = first_end + DOUBLED_SHIFT.len();
+        let Some(second_end) = scan_right(bytes, second, &text) else { continue };
+        if text[first..first_end] != text[second..second_end]
+            || !text[second_end..].starts_with(") & ")
+        {
+            continue;
+        }
+        let digits = second_end + ") & ".len();
+        let len = text[digits..].bytes().take_while(|b| b.is_ascii_alphanumeric()).count();
+        let Some(mask) = number(&text[digits..digits + len]) else { continue };
+        let new = format!("({} & {:#x})", &text[first..first_end], mask & 0xffff_ffff);
+        text.replace_range(start..digits + len, &new);
+    }
+    text
+}
+
+fn number(text: &str) -> Option<u64> {
+    match text.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+fn lower_word_masks(text: &str) -> String {
+    HIGH_ONES_MASK.replace_all(text, "$1 & 0x$2").into_owned()
+}
+
+const ZERO_TEST: &str = "rol32(clz32(";
+const ZERO_TEST_END: &str = "), 27) & 1";
+const NEGATED: &str = ") ^ 1";
+
+pub fn lower_equalities(text: &str) -> String {
+    let mut text = text.to_string();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(ZERO_TEST) {
+        let start = from + found;
+        let open = start + ZERO_TEST.len() - 1;
+        let Some(close) = matching(text.as_bytes(), open) else { break };
+        if !text[close..].starts_with(ZERO_TEST_END) {
+            from = close;
+            continue;
+        }
+        let mut end = close + ZERO_TEST_END.len();
+        let negated =
+            start > 0 && text.as_bytes()[start - 1] == b'(' && text[end..].starts_with(NEGATED);
+        let start = if negated {
+            end += NEGATED.len();
+            start - 1
+        } else {
+            start
+        };
+        let new =
+            format!("({})", equality(&text[open + 1..close], if negated { "!=" } else { "==" }));
+        text.replace_range(start..end, &new);
+        from = start + new.len();
+    }
+    text
+}
+
+fn top_level_operators(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 => {
+                let len =
+                    bytes[i + 1..].iter().take_while(|b| b"+-*/%<>=!&|^?:".contains(b)).count();
+                if len > 0 && bytes.get(i + 1 + len) == Some(&b' ') {
+                    out.push((i + 1, i + 1 + len));
+                    i += len;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn constant(text: &str) -> Option<u32> {
+    match text.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+fn negated_constant(k: u32) -> String {
+    let n = k.wrapping_neg() as i32;
+    if (-0x8000..0).contains(&n) { n.to_string() } else { format!("{:#x}", n as u32) }
+}
+
+fn equality(inner: &str, op: &str) -> String {
+    let ops = top_level_operators(inner);
+    let additive = !ops.is_empty() && ops.iter().all(|&(s, e)| matches!(&inner[s..e], "+" | "-"));
+    let Some(&(s, e)) = ops.last().filter(|_| additive) else {
+        return if ops.is_empty() {
+            format!("{inner} {op} 0")
+        } else {
+            format!("({inner}) {op} 0")
+        };
+    };
+    let (left, right) = (inner[..s].trim_end(), inner[e..].trim_start());
+    match (&inner[s..e], constant(left), constant(right)) {
+        ("+", _, Some(k)) => format!("{} {op} {left}", negated_constant(k)),
+        ("-", Some(_), None) if ops.len() == 1 => format!("{right} {op} {left}"),
+        ("-", _, _) if ops.len() == 1 => format!("{right} {op} {left}"),
+        ("-", _, _) => format!("{left} {op} {right}"),
+        _ => format!("{inner} {op} 0"),
+    }
+}
+
+fn lower_carry_masks(text: &str) -> String {
+    let mut text = text.to_string();
+    loop {
+        let bytes = text.as_bytes();
+        let head = CARRY_MASK_AND.captures_iter(&text).find_map(|c| {
+            let m = c.get(0)?;
+            let end = scan_right(bytes, m.end(), &text)?;
+            (c[1] == c[2])
+                .then(|| (m.start(), end, format!("(({}) ? 0 : {})", &c[3], &text[m.end()..end])))
+        });
+        let tail = head.clone().or_else(|| {
+            AND_CARRY_MASK.captures_iter(&text).find_map(|c| {
+                let m = c.get(0)?;
+                let start = scan_left(bytes, m.start(), &text)?;
+                (c[1] == c[2]).then(|| {
+                    (start, m.end(), format!("(({}) ? 0 : {})", &c[3], &text[start..m.start()]))
+                })
+            })
+        });
+        let Some((start, end, new)) = tail else { break };
+        text.replace_range(start..end, &new);
+    }
+    CARRY_MASK
+        .replace_all(
+            &text,
+            |c: &Captures| {
+                if c[1] == c[2] { "-1 + ".to_string() } else { c[0].to_string() }
+            },
+        )
+        .into_owned()
+}
+
+fn lower_zero_divisor_traps(text: &str) -> Cow<'_, str> {
+    let traps: BTreeSet<String> = ZERO_DIVISOR_TRAP
+        .captures_iter(text)
+        .map(|c| c[1].to_string())
+        .filter(|v| {
+            let definition = format!(r"\b{} = [^;]* == 0;", regex::escape(v));
+            Regex::new(&definition).is_ok_and(|r| r.is_match(text))
+        })
+        .collect();
+    if traps.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = ZERO_DIVISOR_TRAP
+        .replace_all(
+            text,
+            |c: &Captures| {
+                if traps.contains(&c[1]) { String::new() } else { c[0].to_string() }
+            },
+        )
+        .into_owned();
+    for v in &traps {
+        let v = regex::escape(v);
+        let divisor = Regex::new(&format!(r"\({v} \? 1 : ([^()?:;]+)\)")).unwrap();
+        out = divisor.replace_all(&out, "($1)").into_owned();
+    }
+    let chain = Regex::new(r"\b(\w+(?: \| \w+)*) \? __undef(?:8|16|32|64)\(\) : ").unwrap();
+    chain
+        .replace_all(&out, |c: &Captures| {
+            let all_traps = WORD.find_iter(&c[1]).all(|w| traps.contains(w.as_str()));
+            if all_traps { String::new() } else { c[0].to_string() }
+        })
+        .into_owned()
+        .into()
+}
+
+static WIDE_INT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(u?)int64_([tu])\b").unwrap());
+static UNSIGNED_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\buint32_([tu])\b").unwrap());
+static COMPARE_CONSTANT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?P<op> (?:<=|>=|<|>) )(?P<neg>-?)(?P<k>0x[0-9a-fA-F]+|[0-9]+)(?P<end>[^.\w]|$)")
+        .unwrap()
+});
+
+fn shift_compare(text: &str, up: bool) -> String {
+    COMPARE_CONSTANT
+        .replace_all(text, |c: &Captures| {
+            let k = &c["k"];
+            let value = match k.strip_prefix("0x").or_else(|| k.strip_prefix("0X")) {
+                Some(hex) => i128::from_str_radix(hex, 16).ok(),
+                None => k.parse::<i128>().ok(),
+            };
+            let Some(mut value) = value else { return c[0].to_string() };
+            if !c["neg"].is_empty() {
+                value = -value;
+            }
+            let (op, delta) = match (c["op"].trim(), up) {
+                (">", true) => (">=", 1),
+                ("<=", true) => ("<", 1),
+                (">=", false) => (">", -1),
+                ("<", false) => ("<=", -1),
+                _ => return c[0].to_string(),
+            };
+            let shifted = value + delta;
+            if !(-(1i128 << 63)..(1i128 << 64)).contains(&shifted) {
+                return c[0].to_string();
+            }
+            let number = if k.starts_with("0x") && shifted >= 0 {
+                format!("{shifted:#x}")
+            } else {
+                shifted.to_string()
+            };
+            format!(" {op} {number}{}", &c["end"])
+        })
+        .into_owned()
+}
+
+fn flip_compare(text: &str, site: usize) -> String {
+    let mut n = 0;
+    COMPARE_CONSTANT
+        .replace_all(text, |c: &Captures| {
+            let here = n == site;
+            n += 1;
+            if !here {
+                return c[0].to_string();
+            }
+            let up = matches!(c["op"].trim(), ">" | "<=");
+            shift_compare(&c[0], up)
+        })
+        .into_owned()
+}
+
+static FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\buint32_t (\w+);").unwrap());
+static LOCALS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^([ \t]*)uint32_t (\w+(?:, \w+)*);$").unwrap());
+static PARAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(,] ?uint32_t (a\d+)\b").unwrap());
+
+static WORD_TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(u?)int32_([tu])\b").unwrap());
+
+fn flip_type(text: &str, site: usize) -> String {
+    let mut n = 0;
+    WORD_TYPE
+        .replace_all(text, |c: &Captures| {
+            let here = n == site;
+            n += 1;
+            match (here, c[1].is_empty()) {
+                (false, _) => c[0].to_string(),
+                (true, true) => format!("uint32_{}", &c[2]),
+                (true, false) => format!("int32_{}", &c[2]),
+            }
+        })
+        .into_owned()
+}
+
+static SHADOW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*\w+ (shadow_\d+); // in the caller's frame: entry sp \+ \d+\n").unwrap()
+});
+
+fn shadow_param(text: &str) -> String {
+    let names: Vec<String> = SHADOW.captures_iter(text).map(|c| c[1].to_string()).collect();
+    let mut text = text.to_string();
+    for name in names {
+        let assign =
+            Regex::new(&format!(r"(?m)^[ \t]*{name} = (\(u?int32_t\))?(a\d+);\n")).unwrap();
+        let Some(c) = assign.captures(&text) else { continue };
+        let (param, cast) = (c[2].to_string(), c.get(1).is_some());
+        let line = c.get(0).unwrap().range();
+        text.replace_range(line, "");
+        let decl = Regex::new(&format!(
+            r"(?m)^[ \t]*\w+ {name}; // in the caller's frame: entry sp \+ \d+\n"
+        ))
+        .unwrap();
+        text = decl.replace(&text, "").into_owned();
+        text = Regex::new(&format!(r"\b{name}\b"))
+            .unwrap()
+            .replace_all(&text, param.as_str())
+            .into_owned();
+        if cast {
+            let wide = Regex::new(&format!(r"\bu?int64_t {param}\b")).unwrap();
+            text = wide.replace_all(&text, format!("uint32_t {param}")).into_owned();
+        }
+    }
+    text
+}
+
+const MOVE_DISTANCE: usize = 4;
+const NOT_SIMPLE: [&str; 12] = [
+    "return", "goto ", "break", "continue", "case ", "default", "if ", "for ", "while ", "do ",
+    "else", "switch ",
+];
+
+fn is_simple(line: &str) -> bool {
+    let t = line.trim();
+    t.ends_with(';')
+        && t.matches(';').count() == 1
+        && (t.contains(" = ") || t.contains('('))
+        && !t.contains(['{', '}'])
+        && !NOT_SIMPLE.iter().any(|k| t.starts_with(k))
+}
+
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+static ASSIGNMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(v\d+) = ([^;=]+);[ \t]*\n").unwrap());
+static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\w+)\(").unwrap());
+
+fn inlinable(expr: &str) -> bool {
+    !expr.contains("++")
+        && !expr.contains("--")
+        && CALL
+            .captures_iter(expr)
+            .all(|c| matches!(&c[1], "as_u32" | "as_f32" | "as_u64" | "as_f64"))
+}
+
+fn inline_candidates(text: &str) -> Vec<String> {
+    let body = body_start(text);
+    let mut seen: Vec<(String, usize, bool)> = Vec::new();
+    for c in ASSIGNMENT.captures_iter(&text[body..]) {
+        let name = c[1].to_string();
+        let ok = inlinable(&c[2]) && !Regex::new(&format!(r"\b{name}\b")).unwrap().is_match(&c[2]);
+        match seen.iter_mut().find(|s| s.0 == name) {
+            Some(entry) => entry.1 += 1,
+            None => seen.push((name, 1, ok)),
+        }
+    }
+    let assigned_elsewhere = |name: &str| {
+        Regex::new(&format!(r"\b{name} (?:[-+*/&|^]|<<|>>)?= "))
+            .unwrap()
+            .find_iter(&text[body..])
+            .count()
+            > 1
+    };
+    seen.into_iter()
+        .filter(|(name, count, ok)| *count == 1 && *ok && !assigned_elsewhere(name))
+        .filter(|(name, _, _)| {
+            Regex::new(&format!(r"\b{name}\b")).unwrap().find_iter(&text[body..]).count() > 1
+        })
+        .map(|(name, _, _)| name)
+        .collect()
+}
+
+fn inline_name(text: &str, name: &str) -> String {
+    let body = body_start(text);
+    let assign = Regex::new(&format!(r"(?m)^[ \t]*{name} = ([^;=]+);[ \t]*\n")).unwrap();
+    let Some(c) = assign.captures(&text[body..]) else { return text.to_string() };
+    let expr = format!("({})", c[1].trim());
+    let range = c.get(0).unwrap().range();
+    let mut out = text[..body].to_string();
+    out.push_str(&text[body..body + range.start]);
+    let rest = &text[body + range.end..];
+    out.push_str(&Regex::new(&format!(r"\b{name}\b")).unwrap().replace_all(rest, expr.as_str()));
+    out
+}
+
+pub fn order_sites(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let first = text[..body_start(text)].split_inclusive('\n').count();
+    let mut out: Vec<String> =
+        inline_candidates(text).into_iter().map(|n| format!("inline@{n}")).collect();
+    let mut run: Vec<usize> = Vec::new();
+    let mut flush = |run: &mut Vec<usize>| {
+        for &a in run.iter() {
+            for &b in run.iter() {
+                if a != b && a.abs_diff(b) <= MOVE_DISTANCE {
+                    out.push(format!("move@{a}:{b}"));
+                }
+            }
+        }
+        run.clear();
+    };
+    for (i, line) in lines.iter().enumerate().skip(first) {
+        let joins = run.last().is_some_and(|&p| p + 1 == i && indent(lines[p]) == indent(line));
+        if !joins {
+            flush(&mut run);
+        }
+        if is_simple(line) {
+            run.push(i);
+        }
+    }
+    flush(&mut run);
+    out
+}
+
+fn move_line(text: &str, from: usize, to: usize) -> String {
+    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if from >= lines.len() || to >= lines.len() {
+        return text.to_string();
+    }
+    let line = lines.remove(from);
+    lines.insert(to, line);
+    lines.concat()
+}
+
+pub fn sites(text: &str) -> Vec<String> {
+    let mut out: Vec<String> =
+        (0..COMPARE_CONSTANT.find_iter(text).count()).map(|i| format!("cmp@{i}")).collect();
+    out.extend((0..swaps(text).len()).map(|i| format!("swap@{i}")));
+    let mut names = BTreeSet::new();
+    for c in FIELD.captures_iter(text) {
+        names.insert(c[1].to_string());
+    }
+    for c in LOCALS.captures_iter(text) {
+        names.extend(c[2].split(", ").map(String::from));
+    }
+    for c in PARAM.captures_iter(text) {
+        names.insert(c[1].to_string());
+    }
+    out.extend(names.into_iter().map(|n| format!("sign@{n}")));
+    let body = body_start(text);
+    let signature = text[..body].trim_end_matches(['{', '\n']).rfind('\n').map_or(0, |i| i + 1);
+    out.extend(
+        WORD_TYPE
+            .find_iter(text)
+            .enumerate()
+            .filter(|(_, m)| m.start() >= signature)
+            .map(|(i, _)| format!("flip@{i}")),
+    );
+    out
+}
+
+fn sign_name(text: &str, name: &str) -> String {
+    let field = Regex::new(&format!(r"\buint32_t {}\b", regex::escape(name))).unwrap();
+    let text = LOCALS.replace_all(text, |c: &Captures| {
+        let list: Vec<&str> = c[2].split(", ").collect();
+        if !list.contains(&name) {
+            return c[0].to_string();
+        }
+        let rest: Vec<&str> = list.into_iter().filter(|n| *n != name).collect();
+        let indent = &c[1];
+        if rest.is_empty() {
+            format!("{indent}int32_t {name};")
+        } else {
+            format!("{indent}uint32_t {};\n{indent}int32_t {name};", rest.join(", "))
+        }
+    });
+    field.replace_all(&text, format!("int32_t {name}")).into_owned()
+}
+
+static VOID_RETURN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\breturn;").unwrap());
+
+fn return_this(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(open) = lines.iter().position(|l| *l == "{") else { return text.to_string() };
+    let Some(definition) = open.checked_sub(1).map(|i| lines[i]) else {
+        return text.to_string();
+    };
+    let takes_a1 =
+        definition.contains(" a1,") || definition.contains(" a1)") || definition.contains("*a1");
+    if !definition.starts_with("void ") || !takes_a1 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    for (i, line) in lines.iter().enumerate() {
+        if i == open - 1 {
+            out.push_str("void *");
+            out.push_str(&line["void ".len()..]);
+        } else if i > open {
+            out.push_str(&VOID_RETURN.replace_all(line, "return (void *)a1;"));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+static CHAINED_CALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^([ \t]*)(fn_\w+)\(((?:\(uint32_t\))?a1)((?:, [^;\n]*)?)\);\n[ \t]*(v\d+) = a1;",
+    )
+    .unwrap()
+});
+
+fn chain_this(text: &str) -> String {
+    CHAINED_CALL.replace_all(text, "$1$5 = (void *)$2($3$4);").into_owned()
+}
+
+static BIG_EQUALITY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(==|!=) (0x[89a-fA-F][0-9a-fA-F]{7})\b").unwrap());
+
+fn definition(text: &str) -> Option<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let open = lines.iter().position(|l| *l == "{")?;
+    lines.get(open.checked_sub(1)?).copied()
+}
+
+fn argument_index(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (mut depth, mut commas) = (0usize, 0usize);
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' if depth > 0 => depth -= 1,
+            b'(' => {
+                let called =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                return called.then_some(commas);
+            }
+            b'[' | b';' | b'{' | b'}' => return None,
+            b',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn noarg_param(text: &str) -> String {
+    let Some(definition) = definition(text) else { return text.to_string() };
+    let Some(params) = definition.find('(').map(|i| &definition[i..]) else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (at, _) in text.match_indices("__noarg") {
+        let Some(index) = argument_index(text, at) else { continue };
+        let name = format!("a{}", index + 1);
+        let declared = Regex::new(&format!(r"\b{name}\b")).is_ok_and(|r| r.is_match(params));
+        if declared {
+            out.push_str(&text[last..at]);
+            out.push_str(&name);
+            last = at + "__noarg".len();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn body_start(text: &str) -> usize {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        if line.trim_end() == "{" {
+            return at;
+        }
+    }
+    text.len()
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn matching(bytes: &[u8], open: usize) -> Option<usize> {
+    let (o, c) = (bytes[open], if bytes[open] == b'(' { b')' } else { b']' });
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if b == o {
+            depth += 1;
+        } else if b == c {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn matching_back(bytes: &[u8], close: usize) -> Option<usize> {
+    let (c, o) = (bytes[close], if bytes[close] == b')' { b'(' } else { b'[' });
+    let mut depth = 0usize;
+    for i in (0..=close).rev() {
+        if bytes[i] == c {
+            depth += 1;
+        } else if bytes[i] == o {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+static CAST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:const )?(?:struct |union )?(?:\w+_[tu]|int|char|short|long|float|double|void|bool|unsigned(?: \w+)?)(?: ?\*+)?$")
+        .unwrap()
+});
+
+fn is_cast(inner: &str) -> bool {
+    CAST.is_match(inner)
+}
+
+fn scan_right(bytes: &[u8], mut i: usize, text: &str) -> Option<usize> {
+    loop {
+        let &b = bytes.get(i)?;
+        if matches!(b, b'*' | b'~' | b'!' | b'-' | b'&')
+            && bytes.get(i + 1).is_some_and(|&n| n != b' ')
+        {
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            let close = matching(bytes, i)?;
+            if is_cast(&text[i + 1..close]) {
+                i = close + 1;
+                continue;
+            }
+            i = close + 1;
+            break;
+        }
+        if is_word(b) {
+            while bytes.get(i).is_some_and(|&b| is_word(b) || b == b'.') {
+                i += 1;
+            }
+            break;
+        }
+        return None;
+    }
+    loop {
+        match bytes.get(i) {
+            Some(b'(') | Some(b'[') => i = matching(bytes, i)? + 1,
+            Some(b'-') if bytes.get(i + 1) == Some(&b'>') => {
+                i += 2;
+                while bytes.get(i).is_some_and(|&b| is_word(b)) {
+                    i += 1;
+                }
+            }
+            _ => return Some(i),
+        }
+    }
+}
+
+fn scan_left(bytes: &[u8], end: usize, text: &str) -> Option<usize> {
+    let mut i = end;
+    loop {
+        let b = *bytes.get(i.checked_sub(1)?)?;
+        if b == b')' || b == b']' {
+            i = matching_back(bytes, i - 1)?;
+            while i > 0 && is_word(bytes[i - 1]) {
+                i -= 1;
+            }
+        } else if is_word(b) || b == b'.' {
+            while i > 0 && (is_word(bytes[i - 1]) || bytes[i - 1] == b'.') {
+                i -= 1;
+            }
+        } else {
+            return None;
+        }
+        if i >= 2 && &bytes[i - 2..i] == b"->" {
+            i -= 2;
+            continue;
+        }
+        break;
+    }
+    loop {
+        if i == 0 {
+            return Some(i);
+        }
+        let b = bytes[i - 1];
+        if b == b')' {
+            let open = matching_back(bytes, i - 1)?;
+            if !is_cast(&text[open + 1..i - 1]) {
+                return None;
+            }
+            i = open;
+        } else if matches!(b, b'*' | b'~' | b'!' | b'-' | b'&')
+            && (i < 2 || !is_word(bytes[i - 2]) && bytes[i - 2] != b')')
+        {
+            i -= 1;
+        } else {
+            return Some(i);
+        }
+    }
+}
+
+fn precedence(op: &str) -> Option<u8> {
+    Some(match op {
+        "*" | "/" | "%" => 13,
+        "+" | "-" => 12,
+        "<<" | ">>" => 11,
+        "<" | ">" | "<=" | ">=" => 10,
+        "==" | "!=" => 9,
+        "&" => 8,
+        "^" => 7,
+        "|" => 6,
+        "&&" => 5,
+        "||" => 4,
+        "?" | ":" => 3,
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => 2,
+        "," => 1,
+        "(" | "[" | "{" | ";" | ")" | "]" | "return" => 0,
+        _ => return None,
+    })
+}
+
+fn operator_before(text: &str, at: usize) -> Option<(u8, usize)> {
+    let head = text[..at].trim_end_matches(' ');
+    if head.ends_with("return")
+        && !head[..head.len() - 6].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+    {
+        return Some((0, head.len() - 6));
+    }
+    for n in [3, 2, 1] {
+        if head.len() >= n && head.is_char_boundary(head.len() - n) {
+            let op = &head[head.len() - n..];
+            if let Some(p) = precedence(op) {
+                if n == 1 && op == ">" && head.ends_with("->") {
+                    return None;
+                }
+                return Some((p, head.len() - n));
+            }
+        }
+    }
+    None
+}
+
+fn operator_after(text: &str, at: usize) -> Option<(u8, usize)> {
+    let tail = text[at..].trim_start_matches(' ');
+    let skipped = text.len() - at - tail.len();
+    for n in [3, 2, 1] {
+        if tail.len() >= n
+            && tail.is_char_boundary(n)
+            && let Some(p) = precedence(&tail[..n])
+        {
+            return Some((p, at + skipped + n));
+        }
+    }
+    None
+}
+
+fn binary_at(bytes: &[u8], op_start: usize, op_end: usize) -> bool {
+    op_start > 0 && bytes[op_start - 1] == b' ' && bytes.get(op_end) == Some(&b' ')
+}
+
+fn swaps(text: &str) -> Vec<(usize, usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let start = body_start(text);
+    for p in start + 1..bytes.len().saturating_sub(2) {
+        let len = if matches!(&bytes[p..p + 2], b"==" | b"!=") {
+            2
+        } else if matches!(bytes[p], b'+' | b'*' | b'&' | b'|' | b'^') {
+            1
+        } else {
+            continue;
+        };
+        if bytes[p - 1] != b' ' || bytes[p + len] != b' ' {
+            continue;
+        }
+        let own = precedence(&text[p..p + len]).unwrap_or(0);
+        let Some(mut left) = scan_left(bytes, p - 1, text) else { continue };
+        let before = loop {
+            match operator_before(text, left) {
+                Some((prec, at)) if prec > own && prec >= 10 && binary_at(bytes, at, at + 1) => {
+                    match scan_left(bytes, at - 1, text) {
+                        Some(next) => left = next,
+                        None => break None,
+                    }
+                }
+                other => break other.map(|(prec, _)| prec),
+            }
+        };
+        let Some(mut right) = scan_right(bytes, p + len + 1, text) else { continue };
+        let after = loop {
+            match operator_after(text, right) {
+                Some((prec, end)) if prec > own && prec >= 10 && binary_at(bytes, end - 1, end) => {
+                    match scan_right(bytes, end + 1, text) {
+                        Some(next) => right = next,
+                        None => break None,
+                    }
+                }
+                other => break other.map(|(prec, _)| prec),
+            }
+        };
+        if left < start {
+            continue;
+        }
+        if before.is_some_and(|b| b < own) && after.is_some_and(|a| a <= own) {
+            out.push((left, p - 1, p + len + 1, right));
+        }
+    }
+    out
+}
+
+fn swap(text: &str, site: usize) -> String {
+    let Some(&(ls, le, rs, re)) = swaps(text).get(site) else { return text.to_string() };
+    format!("{}{}{}{}{}", &text[..ls], &text[rs..re], &text[le..rs], &text[ls..le], &text[re..])
+}
+
+static UNUSED_ARRAY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]+[\w ]+?\*? ?(\w+)\[\d+\];\n").unwrap());
+
+fn drop_unused(text: &str) -> String {
+    let mut out = text.to_string();
+    for c in UNUSED_ARRAY.captures_iter(text) {
+        let name = Regex::new(&format!(r"\b{}\b", regex::escape(&c[1]))).unwrap();
+        if name.find_iter(text).count() == 1 {
+            out = out.replacen(&c[0], "", 1);
+        }
+    }
+    out
+}
+
+fn reverse_locals(text: &str) -> String {
+    let found: Vec<_> = UNUSED_ARRAY.find_iter(text).collect();
+    if found.len() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, m) in found.iter().enumerate() {
+        out.push_str(&text[last..m.start()]);
+        out.push_str(found[found.len() - 1 - i].as_str());
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+static PASSED_THROUGH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:, (?:r(?:[3-9]|10)|f(?:[1-9]|1[0-3])|__noarg|__clobbered_\w+|0x8[0-9a-f]{3}0000))+\)",
+    )
+    .unwrap()
+});
+
+fn trim_args(text: &str) -> String {
+    let body = body_start(text);
+    let trimmed = PASSED_THROUGH.replace_all(&text[body..], |c: &Captures| {
+        if c[0].contains("0x80000000") { c[0].to_string() } else { ")".to_string() }
+    });
+    format!("{}{}", &text[..body], trimmed)
+}
+
+static VALUE_RETURN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)\breturn ([^;]+);").unwrap());
+static PURE_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[\w\s()*&+\-<>|^~!=.,]*$").unwrap());
+
+fn void_result(text: &str) -> String {
+    let body = body_start(text);
+    let head = &text[..body];
+    let Some(signature) = head.trim_end_matches(['{', '\n']).rfind('\n').map(|i| i + 1) else {
+        return text.to_string();
+    };
+    let line = &head[signature..];
+    let Some(open) = line.find('(') else { return text.to_string() };
+    let Some(name) = line[..open].rsplit(' ').next() else { return text.to_string() };
+    if line.starts_with("void ") {
+        return text.to_string();
+    }
+    let returns = VALUE_RETURN.replace_all(&text[body..], |c: &Captures| {
+        let value = c[1].trim();
+        if value.contains('(') && !PURE_VALUE.is_match(value) || value.contains("fn_") {
+            format!("{value}; return;")
+        } else {
+            "return;".to_string()
+        }
+    });
+    format!("{}void {name}{}{returns}", &head[..signature], &head[signature + open..])
+}
+
+static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
+
+const ORDER: [&str; 15] = [
+    "shadow-param",
+    "narrow",
+    "float",
+    "signed",
+    "cmp-up",
+    "cmp-down",
+    "return-this",
+    "chain-this",
+    "neg-const",
+    "noarg-param",
+    "drop-unused",
+    "reverse-locals",
+    "trim-args",
+    "void-ret",
+    "prototypes",
+];
+
+pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
+    let mut text = text.to_string();
+    let mut ordered: Vec<&String> = transforms.iter().collect();
+    ordered.sort_by_key(|t| ORDER.iter().position(|o| o == t).unwrap_or(ORDER.len()));
+    for t in ordered {
+        text = match t.as_str() {
+            "narrow" => WIDE_INT.replace_all(&text, "${1}int32_$2").into_owned(),
+            "float" => DOUBLE.replace_all(&text, "float$1").into_owned(),
+            "signed" => UNSIGNED_WORD.replace_all(&text, "int32_$1").into_owned(),
+            "cmp-up" => shift_compare(&text, true),
+            "cmp-down" => shift_compare(&text, false),
+            "return-this" => return_this(&text),
+            "chain-this" => chain_this(&text),
+            "neg-const" => BIG_EQUALITY.replace_all(&text, "$1 (int32_t)$2").into_owned(),
+            "noarg-param" => noarg_param(&text),
+            "drop-unused" => drop_unused(&text),
+            "trim-args" => trim_args(&text),
+            "void-ret" => void_result(&text),
+            "shadow-param" => shadow_param(&text),
+            other if other.starts_with("inline@") => inline_name(&text, &other[7..]),
+            "reverse-locals" => reverse_locals(&text),
+            other if other.starts_with("swap@") => match other[5..].parse() {
+                Ok(site) => swap(&text, site),
+                Err(_) => bail!("bad swap site {other:?}"),
+            },
+            other if other.starts_with("cmp@") => match other[4..].parse() {
+                Ok(site) => flip_compare(&text, site),
+                Err(_) => bail!("bad compare site {other:?}"),
+            },
+            other if other.starts_with("sign@") => sign_name(&text, &other[5..]),
+            other if other.starts_with("move@") => match other[5..].split_once(':') {
+                Some((from, to)) => match (from.parse(), to.parse()) {
+                    (Ok(from), Ok(to)) => move_line(&text, from, to),
+                    _ => bail!("bad move site {other:?}"),
+                },
+                None => bail!("bad move site {other:?}"),
+            },
+            other if other.starts_with("flip@") => match other[5..].parse() {
+                Ok(site) => flip_type(&text, site),
+                Err(_) => bail!("bad type site {other:?}"),
+            },
+            other => bail!(
+                "unknown seed variant {other:?} (known: prototypes, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, cmp@N, swap@N, flip@N, sign@NAME, move@A:B, inline@NAME)"
+            ),
+        };
+    }
+    Ok(text)
+}
+
+pub fn label(transforms: &[String]) -> String {
+    if transforms.is_empty() { "as-is".to_string() } else { transforms.join("+") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doubled_words_become_word_masks() {
+        assert_eq!(
+            lower("    v1->f0x0_32 = (((uint64_t)v10 << 32) | v10) & 0xfffffffffffeffff;\n"),
+            "    v1->f0x0_32 = (v10 & 0xfffeffff);\n"
+        );
+        assert_eq!(
+            lower(
+                "    x = ((((uint64_t)v3 << 32) | v3) & 0x80000000) | ((uint64_t)v1->f0x20_32 & 0xffffffff7fffffff);\n"
+            ),
+            "    x = ((v3 & 0x80000000)) | (v1->f0x20_32 & 0x7fffffff);\n"
+        );
+        assert_eq!(
+            lower("    x = (((uint64_t)a << 32) | b) & 0xff;\n"),
+            "    x = (((uint64_t)a << 32) | b) & 0xff;\n"
+        );
+        assert_eq!(
+            lower("    x = ((((uint64_t)v31 << 32) | v31) & 8) | y;\n"),
+            "    x = ((v31 & 0x8)) | y;\n"
+        );
+    }
+
+    #[test]
+    fn simple_statements_move() {
+        let text = "int f(int a1)\n{\n    int v1;\n\n    g(a1);\n    v1->f0xc_32 = 1;\n    v1->f0x14_32 = 2;\n    if (a1) {\n        h();\n    }\n    return 0;\n}\n";
+        let sites = order_sites(text);
+        assert_eq!(sites, ["move@4:5", "move@4:6", "move@5:4", "move@5:6", "move@6:4", "move@6:5"]);
+        let moved = apply(text, &["move@5:6".to_string()]).unwrap();
+        assert!(moved.contains("    v1->f0x14_32 = 2;\n    v1->f0xc_32 = 1;\n    if"));
+        assert_eq!(
+            apply(text, &["move@6:4".to_string()]).unwrap().lines().nth(4),
+            Some("    v1->f0x14_32 = 2;")
+        );
+    }
+
+    #[test]
+    fn shadow_homes_become_parameters() {
+        let text = "uint32_t f(uint32_t a1, uint64_t a2)\n{\n    uint32_t shadow_7; // in the caller's frame: entry sp + 28\n\n    shadow_7 = (uint32_t)a2;\n    return g(a1, (uint32_t)&shadow_7);\n}\n";
+        assert_eq!(
+            shadow_param(text),
+            "uint32_t f(uint32_t a1, uint32_t a2)\n{\n\n    return g(a1, (uint32_t)&a2);\n}\n"
+        );
+    }
+
+    #[test]
+    fn single_assignments_inline() {
+        let text = "int f(int a1)\n{\n    int v1, v2;\n\n    v1 = a1 + 8;\n    g(v1);\n    v2 = h();\n    v2 = v2 + 1;\n    k(v1, v2);\n    return 0;\n}\n";
+        assert_eq!(inline_candidates(text), ["v1"]);
+        assert_eq!(
+            inline_name(text, "v1"),
+            "int f(int a1)\n{\n    int v1, v2;\n\n    g((a1 + 8));\n    v2 = h();\n    v2 = v2 + 1;\n    k((a1 + 8), v2);\n    return 0;\n}\n"
+        );
+    }
+
+    #[test]
+    fn zero_tests_become_equalities() {
+        assert_eq!(
+            lower_equalities("return rol32(clz32(a2 + 0x7cdcadf8), 27) & 1;"),
+            "return (0x83235208 == a2);"
+        );
+        assert_eq!(lower_equalities("x = rol32(clz32(v1 - 2), 27) & 1;"), "x = (2 == v1);");
+        assert_eq!(lower_equalities("x = rol32(clz32(0x10 - a2), 27) & 1;"), "x = (a2 == 0x10);");
+        assert_eq!(lower_equalities("x = rol32(clz32(a + 1), 27) & 1;"), "x = (-1 == a);");
+        assert_eq!(
+            lower_equalities("x = (rol32(clz32(v->f0x4_32), 27) & 1) ^ 1;"),
+            "x = (v->f0x4_32 != 0);"
+        );
+        assert_eq!(
+            lower_equalities("x = rol32(clz32(v1 & 0x4), 27) & 1;"),
+            "x = ((v1 & 0x4) == 0);"
+        );
+        assert_eq!(
+            lower_equalities("x = rol32(clz32(f(a, b) - g(c)), 27) & 1;"),
+            "x = (g(c) == f(a, b));"
+        );
+        assert_eq!(lower_equalities("x = rol32(clz32(a - b - 4), 27) & 1;"), "x = (a - b == 4);");
+        assert_eq!(lower_equalities("x = rol32(clz32(a), 3);"), "x = rol32(clz32(a), 3);");
+    }
+
+    #[test]
+    fn commutative_operands_swap() {
+        let head = "int f(int a1)\n{\n";
+        let t = |body: &str, site: usize| {
+            swap(&format!("{head}{body}"), site)[head.len()..].to_string()
+        };
+        assert_eq!(t("    v2 = a2 + v1->f0x8_32;\n", 0), "    v2 = v1->f0x8_32 + a2;\n");
+        assert_eq!(t("    x = a * b + c;\n", 0), "    x = b * a + c;\n");
+        assert_eq!(t("    x = a * b + c;\n", 1), "    x = c + a * b;\n");
+        assert_eq!(
+            t("    x = (uint32_t)a1 + 12 & g(3, 4);\n", 0),
+            "    x = 12 + (uint32_t)a1 & g(3, 4);\n"
+        );
+        assert_eq!(swaps(&format!("{head}    x = a - b + c;\n")).len(), 0);
+        assert_eq!(
+            t("    return (a2 == (uint32_t)lbl_1 + 4);\n", 0),
+            "    return ((uint32_t)lbl_1 + 4 == a2);\n"
+        );
+        assert_eq!(t("    if (v1->f0x4_32 != a1) {\n", 0), "    if (a1 != v1->f0x4_32) {\n");
+        assert_eq!(swaps(&format!("{head}    if (*(uint32_u *)v1 + 4 == x) {{\n")).len(), 2);
+        assert_eq!(
+            t("    if (*(uint32_u *)v1 + 4 == x) {\n", 1),
+            "    if (x == *(uint32_u *)v1 + 4) {\n"
+        );
+        assert_eq!(
+            t("    if (*(uint32_u *)v1 + 4 == x) {\n", 0),
+            "    if (4 + *(uint32_u *)v1 == x) {\n"
+        );
+    }
+
+    #[test]
+    fn unused_arrays_drop_and_locals_reverse() {
+        let s = "int f(void)\n{\n    uint8_t local_280[80];\n    uint8_t local_120[264];\n    g(local_120);\n}\n";
+        assert_eq!(
+            drop_unused(s),
+            "int f(void)\n{\n    uint8_t local_120[264];\n    g(local_120);\n}\n"
+        );
+        let s = "int f(void)\n{\n    uint8_t a[1];\n    uint8_t b[2];\n    g(a, b);\n}\n";
+        assert_eq!(
+            reverse_locals(s),
+            "int f(void)\n{\n    uint8_t b[2];\n    uint8_t a[1];\n    g(a, b);\n}\n"
+        );
+    }
+
+    #[test]
+    fn results_drop_but_calls_stay() {
+        let s = "int g(void);\nuint64_t f(uint32_t a1)\n{\n    if (a1) {\n        return fn_1(a1);\n    }\n    return a1 + 1;\n}\n";
+        let want = "int g(void);\nvoid f(uint32_t a1)\n{\n    if (a1) {\n        fn_1(a1); return;\n    }\n    return;\n}\n";
+        assert_eq!(void_result(s), want);
+    }
+
+    #[test]
+    fn passed_through_arguments_trim() {
+        let s = "int f(void)\n{\n    g(a2, 0x8208d9ec, a1, r6, r7, r8, r9, 0x82090000) /* likely */;\n    h(a1, 0x80000000);\n}\n";
+        let want =
+            "int f(void)\n{\n    g(a2, 0x8208d9ec, a1) /* likely */;\n    h(a1, 0x80000000);\n}\n";
+        assert_eq!(trim_args(s), want);
+    }
+
+    #[test]
+    fn noarg_takes_the_callers_parameter() {
+        let s =
+            "void f(void *a1, uint64_t a2)\n{\n    g((int32_t)a1, __noarg, h(1, __noarg));\n}\n";
+        let want = "void f(void *a1, uint64_t a2)\n{\n    g((int32_t)a1, a2, h(1, a2));\n}\n";
+        assert_eq!(noarg_param(s), want);
+        let s = "void f(void *a1)\n{\n    g(a1, __noarg);\n}\n";
+        assert_eq!(noarg_param(s), s);
+    }
+
+    #[test]
+    fn big_equality_constants_turn_signed() {
+        let t =
+            apply("if (a2 == 0x9018662d || a2 != 0x12345678)", &["neg-const".to_string()]).unwrap();
+        assert_eq!(t, "if (a2 == (int32_t)0x9018662d || a2 != 0x12345678)");
+    }
+
+    #[test]
+    fn float_to_int_becomes_a_cast() {
+        let s = "return f64_unordered(v1, v1) ? 0x80000000 : f64_to_i32_trunc_sat(v1);";
+        assert_eq!(lower(s), "return (uint32_t)(int32_t)(v1);");
+        let s = "x = f64_unordered(v2, v2) ? 0x8000000000000000 : f64_to_i64_trunc_sat(v2);";
+        assert_eq!(lower(s), "x = (uint64_t)(int64_t)(v2);");
+        let s = "f64_unordered(v1, v2) ? 0x80000000 : f64_to_i32_trunc_sat(v1)";
+        assert_eq!(lower(s), s);
+    }
+
+    #[test]
+    fn zero_divisor_trap_becomes_a_plain_division() {
+        let s = "    v1 = a1 == 0;\n    if (v1) __trap(\"other\");\n    v2 = 7 / (v1 ? 1 : a1);\n    *p = v1 ? __undef32() : v2;\n";
+        assert_eq!(lower(s), "    v1 = a1 == 0;\n    v2 = 7 / (a1);\n    *p = v2;\n");
+    }
+
+    #[test]
+    fn carry_mask_operand_with_cast() {
+        let s = "v3 = (~a5 + a5 + (local_46c == 0)) & (uint64_t)&local_46c;";
+        assert_eq!(lower(s), "v3 = ((local_46c == 0) ? 0 : (uint64_t)&local_46c);");
+    }
+
+    #[test]
+    fn carry_masks_become_selects() {
+        let s = "return (~__clobbered_r5 + __clobbered_r5 + (v2 == -1)) & v2;";
+        assert_eq!(lower(s), "return ((v2 == -1) ? 0 : v2);");
+        let s = "x = v1->f0x8_32 & (~v3 + v3 + (*(uint8_t *)&g_1 != 0));";
+        assert_eq!(lower(s), "x = ((*(uint8_t *)&g_1 != 0) ? 0 : v1->f0x8_32);");
+        let s = "x = (~v3 + v3 + (a1 > 4)) | 1;";
+        assert_eq!(lower(s), "x = (-1 + (a1 > 4)) | 1;");
+        let s = "x = ~v3 + v4 + 1;";
+        assert_eq!(lower(s), s);
+    }
+
+    #[test]
+    fn compares_shift_their_constant() {
+        let s = "if (v1 > 4 && v2 <= 0x10 && v3 >= 7 && v4 < 2 && v5 > 1.5 && v6 > a1) {";
+        assert_eq!(
+            apply(s, &["cmp-up".into()]).unwrap(),
+            "if (v1 >= 5 && v2 < 0x11 && v3 >= 7 && v4 < 2 && v5 > 1.5 && v6 > a1) {"
+        );
+        assert_eq!(
+            apply(s, &["cmp-down".into()]).unwrap(),
+            "if (v1 > 4 && v2 <= 0x10 && v3 > 6 && v4 <= 1 && v5 > 1.5 && v6 > a1) {"
+        );
+        assert_eq!(apply("x = v1 < -3;", &["cmp-down".into()]).unwrap(), "x = v1 <= -4;");
+    }
+
+    #[test]
+    fn sites_flip_one_place() {
+        let s = "struct s { uint32_t f0x4_32; };\nvoid f(uint32_t a1)\n{\n    uint32_t v1, v2;\n\n    if (v1 > 4 && v2 < 9) {\n";
+        assert_eq!(
+            sites(s),
+            ["cmp@0", "cmp@1", "sign@a1", "sign@f0x4_32", "sign@v1", "sign@v2", "flip@1", "flip@2"]
+        );
+        assert_eq!(
+            apply(s, &["flip@1".into()]).unwrap().lines().nth(1),
+            Some("void f(int32_t a1)")
+        );
+        assert_eq!(
+            apply(&apply(s, &["signed".into()]).unwrap(), &["flip@2".into()])
+                .unwrap()
+                .lines()
+                .nth(3),
+            Some("    uint32_t v1, v2;")
+        );
+        assert_eq!(
+            apply(s, &["cmp@1".into()]).unwrap(),
+            "struct s { uint32_t f0x4_32; };\nvoid f(uint32_t a1)\n{\n    uint32_t v1, v2;\n\n    if (v1 > 4 && v2 <= 8) {\n"
+        );
+        assert_eq!(
+            apply(s, &["sign@v1".into(), "sign@f0x4_32".into()]).unwrap(),
+            "struct s { int32_t f0x4_32; };\nvoid f(uint32_t a1)\n{\n    uint32_t v2;\n    int32_t v1;\n\n    if (v1 > 4 && v2 < 9) {\n"
+        );
+        assert_eq!(
+            apply(s, &["sign@a1".into()]).unwrap().lines().nth(1),
+            Some("void f(int32_t a1)")
+        );
+    }
+
+    #[test]
+    fn constructors_return_this() {
+        let s = "struct s;\nvoid fn_1(struct s *a1)\n{\n    if (x) {\n        return;\n    }\n    return;\n}\n";
+        assert_eq!(
+            apply(s, &["return-this".into()]).unwrap(),
+            "struct s;\nvoid *fn_1(struct s *a1)\n{\n    if (x) {\n        return (void *)a1;\n    }\n    return (void *)a1;\n}\n"
+        );
+        let s = "uint32_t fn_1(uint32_t a1)\n{\n    return a1;\n}\n";
+        assert_eq!(apply(s, &["return-this".into()]).unwrap(), s);
+    }
+
+    #[test]
+    fn base_constructor_result_becomes_this() {
+        let s = "    fn_82D32AA0((uint32_t)a1, a2, (uint32_t)a3);\n    v1 = a1;\n    v1->f0xa8_32 = 0;\n";
+        assert_eq!(
+            apply(s, &["chain-this".into()]).unwrap(),
+            "    v1 = (void *)fn_82D32AA0((uint32_t)a1, a2, (uint32_t)a3);\n    v1->f0xa8_32 = 0;\n"
+        );
+    }
+
+    #[test]
+    fn other_traps_stay() {
+        let s = "    v1 = a1 == 1;\n    if (v1) __trap(\"other\");\n";
+        assert_eq!(lower(s), s);
+    }
+
+    #[test]
+    fn variants_rewrite_types() {
+        let s = "uint64_t a; int64_u b; double c; double_u d; uint64_tx e;";
+        let narrow = apply(s, &["narrow".into()]).unwrap();
+        assert_eq!(narrow, "uint32_t a; int32_u b; double c; double_u d; uint64_tx e;");
+        let both = apply(s, &["narrow".into(), "float".into()]).unwrap();
+        assert_eq!(both, "uint32_t a; int32_u b; float c; float_u d; uint64_tx e;");
+        let signed = apply(s, &["narrow".into(), "signed".into()]).unwrap();
+        assert_eq!(signed, "int32_t a; int32_u b; double c; double_u d; uint64_tx e;");
+    }
+}

@@ -1,12 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
+use regex::Regex;
 
 use crate::diff::{self, Options};
+use crate::lower;
 use crate::manifest::{self, address_of};
 use crate::project::Project;
 
@@ -72,6 +75,88 @@ struct Translator {
     globals: HashMap<String, Global>,
     symbols: Vec<(u64, u64, String)>,
     header: Option<String>,
+    prototypes: HashMap<String, String>,
+    thunks: HashMap<String, Vec<String>>,
+}
+
+fn references(obj: &Path) -> HashSet<String> {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    let mut out = HashSet::new();
+    let Ok(data) = std::fs::read(obj) else { return out };
+    let Ok(file) = object::File::parse(&*data) else { return out };
+    for section in file.sections() {
+        for (_, reloc) in section.relocations() {
+            if let object::RelocationTarget::Symbol(i) = reloc.target()
+                && let Ok(sym) = file.symbol_by_index(i)
+                && let Ok(name) = sym.name()
+            {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn load_thunks(project: &Project, entries: &[manifest::Entry]) -> HashMap<String, Vec<String>> {
+    let mut thunks: HashMap<String, Vec<String>> = HashMap::new();
+    for e in entries.iter().filter(|e| e.size == 4) {
+        let refs = references(&project.targets.join(format!("{}.obj", e.name)));
+        if let [to] = refs.into_iter().collect::<Vec<_>>().as_slice() {
+            thunks.entry(to.clone()).or_default().push(e.name.clone());
+        }
+    }
+    thunks
+}
+
+static RECORD_POINTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:struct|union) \w+ \*+").unwrap());
+
+pub fn definition(text: &str) -> Option<&str> {
+    let mut previous = None;
+    for line in body(text).lines() {
+        if line == "{" {
+            return previous;
+        }
+        previous = Some(line);
+    }
+    None
+}
+
+fn prototype(text: &str, c_name: &str, target: &str) -> Option<String> {
+    let line = definition(text)?;
+    if !(line.contains("float") || line.contains("double")) || line.contains("...") {
+        return None;
+    }
+    let line = RECORD_POINTER.replace_all(line, "void *");
+    let at = line.find(&format!("{c_name}("))?;
+    Some(format!("{}{target}{};", &line[..at], &line[at + c_name.len()..]))
+}
+
+fn load_prototypes(
+    seeds: &Seeds,
+    names: &HashMap<String, String>,
+    jobs: usize,
+) -> HashMap<String, String> {
+    let files: Vec<_> = seeds.by_address.values().collect();
+    let chunk = files.len().div_ceil(jobs.max(1)).max(1);
+    let found = Mutex::new(HashMap::new());
+    std::thread::scope(|scope| {
+        for part in files.chunks(chunk) {
+            let found = &found;
+            scope.spawn(move || {
+                let mut local = Vec::new();
+                for (c_name, path) in part {
+                    let Some(target) = names.get(c_name) else { continue };
+                    let Ok(text) = std::fs::read_to_string(path) else { continue };
+                    if let Some(p) = prototype(&text, c_name, target) {
+                        local.push((target.clone(), p));
+                    }
+                }
+                found.lock().unwrap().extend(local);
+            });
+        }
+    });
+    found.into_inner().unwrap()
 }
 
 fn load_globals(seeds: &Path) -> HashMap<String, Global> {
@@ -119,6 +204,9 @@ fn load_symbols(path: &Path) -> Result<(DataSymbols, HashMap<u64, String>)> {
             functions.insert(address, name.trim().to_string());
             continue;
         }
+        if !name.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
         let size = rest
             .split_whitespace()
             .find_map(|w| w.strip_prefix("size:0x"))
@@ -137,15 +225,60 @@ impl Translator {
         (address < base + size.max(&1)).then_some((*base, name.as_str()))
     }
 
-    fn translate(&self, text: &str) -> String {
-        let source = body(text);
+    fn address_constant(&self, token: &str, own: &str) -> Option<(String, Reference)> {
+        let hex = token.strip_prefix("0x")?.trim_end_matches(['u', 'U', 'l', 'L']);
+        let address = u64::from_str_radix(hex, 16).ok()?;
+        if !(IMAGE_START..IMAGE_END).contains(&address) {
+            return None;
+        }
+        if let Some(name) = self.by_address.get(&address) {
+            let text = format!("(uint32_t){name}");
+            if name == own {
+                return Some((text, Reference::Own));
+            }
+            return Some((text, Reference::Function(name.clone())));
+        }
+        let (base, symbol) = self.containing(address)?;
+        let text = match address - base {
+            0 => format!("(uint32_t){symbol}"),
+            offset => format!("(uint32_t)({symbol} + {offset:#x})"),
+        };
+        Some((text, Reference::Data(symbol.to_string())))
+    }
+
+    fn callee<'a>(&'a self, target: &'a str, refs: &HashSet<String>) -> &'a str {
+        if refs.is_empty() || refs.contains(target) {
+            return target;
+        }
+        self.thunks
+            .get(target)
+            .and_then(|list| list.iter().find(|t| refs.contains(*t)))
+            .map_or(target, String::as_str)
+    }
+
+    fn translate(&self, text: &str, own: &str, refs: &HashSet<String>) -> Translated {
+        let lowered = lower::lower_equalities(body(text));
+        let source = lowered.as_str();
         let mut out = String::with_capacity(source.len());
         let mut used = BTreeSet::new();
+        let mut called = BTreeSet::new();
+        let mut addressed = BTreeSet::new();
+        let mut bases = BTreeSet::new();
         let bytes = source.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             let c = bytes[i];
-            if c == b'"' || c == b'\'' {
+            if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push_str(&source[start..i]);
+            } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let start = i;
+                i = source[i + 2..].find("*/").map_or(bytes.len(), |e| i + 2 + e + 2);
+                out.push_str(&source[start..i]);
+            } else if c == b'"' || c == b'\'' {
                 let start = i;
                 i += 1;
                 while i < bytes.len() && bytes[i] != c {
@@ -164,12 +297,40 @@ impl Translator {
                     self.by_address.get(&u64::from_str_radix(hex, 16).ok()?)
                 };
                 if let Some(target) = self.names.get(word).or_else(by_address) {
+                    let target = self.callee(target, refs);
+                    if target != own && self.prototypes.contains_key(target) {
+                        called.insert(target.to_string());
+                    } else if target != own && bytes.get(i) != Some(&b'(') {
+                        addressed.insert(target.to_string());
+                    }
                     out.push_str(target);
                 } else {
                     if self.globals.contains_key(word) {
                         used.insert(word.to_string());
                     }
                     out.push_str(word);
+                }
+            } else if c.is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let token = &source[start..i];
+                match self.address_constant(token, own) {
+                    Some((text, Reference::Data(symbol))) => {
+                        bases.insert(symbol);
+                        out.push_str(&text);
+                    }
+                    Some((text, Reference::Function(name))) => {
+                        if self.prototypes.contains_key(&name) {
+                            called.insert(name);
+                        } else {
+                            addressed.insert(name);
+                        }
+                        out.push_str(&text);
+                    }
+                    Some((text, Reference::Own)) => out.push_str(&text),
+                    None => out.push_str(token),
                 }
             } else {
                 let start = i;
@@ -179,6 +340,7 @@ impl Translator {
                     && bytes[i] != b'_'
                     && bytes[i] != b'"'
                     && bytes[i] != b'\''
+                    && bytes[i] != b'/'
                 {
                     i += 1;
                 }
@@ -189,19 +351,18 @@ impl Translator {
         if let Some(header) = &self.header {
             let _ = writeln!(head, "#include \"{header}\"");
         }
-        let mut bases = BTreeMap::new();
         let mut defines = String::new();
         for name in &used {
             let global = &self.globals[name];
             match self.containing(global.address).filter(|_| !self.symbols.is_empty()) {
                 Some((base, symbol)) => {
-                    bases.insert(symbol.to_string(), ());
+                    bases.insert(symbol.to_string());
                     let offset = global.address - base;
                     let kind = &global.kind;
                     if global.array {
                         let _ = writeln!(
                             defines,
-                            "#define {name} (({kind} *)({symbol} + {offset:#x}))"
+                            "#define {name} (*({kind} (*)[1])({symbol} + {offset:#x}))"
                         );
                     } else {
                         let _ = writeln!(
@@ -216,33 +377,73 @@ impl Translator {
                 }
             }
         }
-        for symbol in bases.keys() {
+        for symbol in &bases {
             let _ = writeln!(head, "extern unsigned char {symbol}[];");
         }
+        for name in addressed.difference(&called) {
+            let _ = writeln!(head, "int {name}();");
+        }
         head.push_str(&defines);
-        head.push_str(&out);
-        head
+        let mut prototypes = String::new();
+        for name in &called {
+            let _ = writeln!(prototypes, "{}", self.prototypes[name]);
+        }
+        Translated { head, prototypes, body: out }
+    }
+}
+
+const IMAGE_START: u64 = 0x8000_0000;
+const IMAGE_END: u64 = 0x1_0000_0000;
+
+enum Reference {
+    Data(String),
+    Function(String),
+    Own,
+}
+
+struct Translated {
+    head: String,
+    prototypes: String,
+    body: String,
+}
+
+impl Translated {
+    fn text(&self, transforms: &[String]) -> Result<String> {
+        let with_prototypes = transforms.iter().any(|t| t == "prototypes");
+        let rest: Vec<String> = transforms.iter().filter(|t| *t != "prototypes").cloned().collect();
+        let mut text = self.head.clone();
+        if with_prototypes {
+            text.push_str(&self.prototypes);
+        }
+        text.push_str(&self.body);
+        lower::apply(&lower::lower(&text), &rest)
     }
 }
 
 pub fn run(project: &Project, args: &[String]) -> Result<i32> {
     let mut jobs = std::thread::available_parallelism().map_or(8, |n| n.get());
     let mut limit = usize::MAX;
+    let mut seeds_dir = project.seeds.clone();
+    let mut resume_from = None;
+    let mut moves = project.seed_moves.clone();
     let mut i = 0;
     while i < args.len() {
         let value = args.get(i + 1).ok_or_else(|| anyhow!("{} needs a value", args[i]))?;
         match args[i].as_str() {
             "--jobs" => jobs = value.parse()?,
             "--limit" => limit = value.parse()?,
+            "--seeds" => seeds_dir = Some(PathBuf::from(value)),
+            "--resume" => resume_from = Some(PathBuf::from(value)),
+            "--moves" => {
+                moves = value.split(',').filter(|m| !m.is_empty()).map(String::from).collect()
+            }
             other => bail!("unknown option {other}"),
         }
         i += 2;
     }
-    let seeds_dir = project
-        .seeds
-        .as_ref()
+    let seeds_dir = seeds_dir
         .ok_or_else(|| anyhow!("objfast.json: \"seeds\" must name a fast-decomp export"))?;
-    let seeds = Seeds::load(seeds_dir)?;
+    let seeds = Seeds::load(&seeds_dir)?;
     let mut entries: Vec<_> =
         manifest::read(&project.targets)?.into_iter().filter(|e| e.function).collect();
     entries.sort_by(|a, b| a.size.cmp(&b.size).then_with(|| a.name.cmp(&b.name)));
@@ -267,68 +468,53 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
             names.insert(c_name.clone(), e.name.clone());
         }
     }
+    let wants_prototypes = project.seed_variants.iter().flatten().any(|t| t == "prototypes");
+    let prototypes =
+        if wants_prototypes { load_prototypes(&seeds, &names, jobs) } else { HashMap::new() };
     let translator = Translator {
         names,
         by_address,
         globals: load_globals(&seeds.dir),
         symbols,
         header: project.seed_header.clone(),
+        prototypes,
+        thunks: load_thunks(project, &entries),
     };
     std::fs::create_dir_all(&project.seed_work)?;
-    std::fs::create_dir_all(&project.matched)?;
-    let todo: Vec<_> = entries
-        .iter()
-        .filter(|e| !project.matched.join(format!("{}.c", e.name)).is_file())
-        .take(limit)
-        .collect();
+    for (dir, _) in &project.variants {
+        std::fs::create_dir_all(dir)?;
+    }
+    let todo: Vec<_> =
+        entries.iter().filter(|e| project.matched_source(&e.name).is_none()).take(limit).collect();
+    let resume = match &resume_from {
+        Some(path) => load_resume(project, path)?,
+        None => HashMap::new(),
+    };
+    let plan = Plan { moves: &moves, resume: &resume };
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(todo.len()));
-    let quiet = Options { context: None, json: false };
-    std::thread::scope(|scope| {
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::new();
         for worker in 0..jobs.max(1) {
-            let (next, results, todo, translator, seeds, quiet) =
-                (&next, &results, &todo, &translator, &seeds, &quiet);
-            scope.spawn(move || {
+            let (next, results, todo, translator, seeds, plan) =
+                (&next, &results, &todo, &translator, &seeds, &plan);
+            handles.push(scope.spawn(move || -> Result<()> {
                 loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(entry) = todo.get(k) else { break };
-                    let name = &entry.name;
-                    let outcome = (|| -> Result<(&'static str, String)> {
-                        let Some(path) = seeds.file_for(name) else {
-                            return Ok(("noseed", String::new()));
-                        };
-                        let src = project.seed_work.join(format!("{name}.c"));
-                        let text = translator.translate(&std::fs::read_to_string(path)?);
-                        std::fs::write(&src, &text)?;
-                        let obj = match project.compile(&src, worker)? {
-                            Ok(obj) => obj,
-                            Err(log) => {
-                                std::fs::write(
-                                    project.seed_work.join(format!("{name}.err")),
-                                    &log,
-                                )?;
-                                return Ok(("error", String::new()));
-                            }
-                        };
-                        let target = project.targets.join(format!("{name}.obj"));
-                        let result = diff::diff(&target, &obj, name, None, quiet);
-                        let _ = std::fs::remove_file(&obj);
-                        let result = result?;
-                        if result.exact {
-                            std::fs::write(project.matched.join(format!("{name}.c")), &text)?;
-                            return Ok(("match", "100.00".into()));
-                        }
-                        Ok(("diff", format!("{:.2}", result.percent)))
-                    })();
-                    let row = match outcome {
-                        Ok((status, percent)) => (name.clone(), status, percent),
-                        Err(e) => (name.clone(), "error", format!("{e:#}")),
-                    };
-                    results.lock().unwrap().push(row);
+                    let start = next.fetch_add(BATCH, Ordering::Relaxed);
+                    if start >= todo.len() {
+                        return Ok(());
+                    }
+                    let chunk = &todo[start..(start + BATCH).min(todo.len())];
+                    let rows = seed_batch(project, translator, seeds, chunk, worker, plan)?;
+                    results.lock().unwrap().extend(rows);
                 }
-            });
+            }));
         }
-    });
+        for h in handles {
+            h.join().map_err(|_| anyhow!("a seed worker panicked"))??;
+        }
+        Ok(())
+    })?;
     let mut results = results.into_inner().unwrap();
     results.sort();
     let mut tsv = String::new();
@@ -347,6 +533,257 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         project.seed_work.display()
     ));
     Ok(0)
+}
+
+const BATCH: usize = 32;
+
+struct Best {
+    percent: f32,
+    transforms: Vec<String>,
+    flags: usize,
+    text: String,
+}
+
+struct Job<'a> {
+    name: &'a str,
+    translated: Translated,
+    tried: HashSet<(usize, String)>,
+    best: Option<Best>,
+    first_error: Option<String>,
+    matched: Option<String>,
+}
+
+struct Attempt {
+    job: usize,
+    transforms: Vec<String>,
+}
+
+struct Batch<'p> {
+    project: &'p Project,
+    worker: usize,
+    work: PathBuf,
+}
+
+impl Batch<'_> {
+    fn run(&self, jobs: &mut [Job<'_>], attempts: Vec<Attempt>, flags: usize) -> Result<bool> {
+        let project = self.project;
+        let (dir, flag_list) = &project.variants[flags];
+        let mut slots: Vec<Vec<(usize, Vec<String>, String)>> = Vec::new();
+        let mut per_job: HashMap<usize, usize> = HashMap::new();
+        for a in attempts {
+            let job = &mut jobs[a.job];
+            if job.matched.is_some() {
+                continue;
+            }
+            let text = job.translated.text(&a.transforms)?;
+            if !job.tried.insert((flags, text.clone())) {
+                continue;
+            }
+            let slot = per_job.entry(a.job).or_default();
+            if slots.len() <= *slot {
+                slots.push(Vec::new());
+            }
+            slots[*slot].push((a.job, a.transforms, text));
+            *slot += 1;
+        }
+        let quiet = Options { context: None, json: false };
+        let mut improved = false;
+        for (k, slot) in slots.into_iter().enumerate() {
+            let src_dir = self.work.join(format!("src{k}"));
+            std::fs::create_dir_all(&src_dir)?;
+            let mut srcs = Vec::with_capacity(slot.len());
+            for (j, _, text) in &slot {
+                let src = src_dir.join(format!("{}.c", jobs[*j].name));
+                std::fs::write(&src, text)?;
+                srcs.push(src);
+            }
+            let objs =
+                project.compile_many(&srcs, &self.work.join("obj"), self.worker, flag_list)?;
+            for (((j, transforms, text), obj), src) in slot.into_iter().zip(objs).zip(&srcs) {
+                let _ = std::fs::remove_file(src);
+                let job = &mut jobs[j];
+                let obj = match obj {
+                    Ok(obj) => obj,
+                    Err(log) => {
+                        job.first_error.get_or_insert(log);
+                        continue;
+                    }
+                };
+                let target = project.targets.join(format!("{}.obj", job.name));
+                let result = diff::diff(&target, &obj, job.name, None, &quiet);
+                let _ = std::fs::remove_file(&obj);
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        job.first_error.get_or_insert(format!("{error:#}"));
+                        continue;
+                    }
+                };
+                let label = format!("{}\t{}", flag_list.join(" "), lower::label(&transforms));
+                if result.exact {
+                    std::fs::write(dir.join(format!("{}.c", job.name)), &text)?;
+                    job.matched = Some(format!("100.00\t{label}"));
+                    improved = true;
+                } else if job.best.as_ref().is_none_or(|b| result.percent > b.percent) {
+                    job.best = Some(Best { percent: result.percent, transforms, flags, text });
+                    improved = true;
+                }
+            }
+        }
+        Ok(improved)
+    }
+}
+
+struct Plan<'a> {
+    moves: &'a [String],
+    resume: &'a HashMap<String, (usize, Vec<String>)>,
+}
+
+fn load_resume(project: &Project, path: &Path) -> Result<HashMap<String, (usize, Vec<String>)>> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let [name, "diff", _, flags, label] = cols.as_slice() else { continue };
+        let Some(index) = project.variants.iter().position(|(_, list)| list.join(" ") == *flags)
+        else {
+            continue;
+        };
+        let transforms = if *label == "as-is" {
+            Vec::new()
+        } else {
+            label.split('+').map(String::from).collect()
+        };
+        out.insert(name.to_string(), (index, transforms));
+    }
+    Ok(out)
+}
+
+fn seed_batch(
+    project: &Project,
+    translator: &Translator,
+    seeds: &Seeds,
+    chunk: &[&manifest::Entry],
+    worker: usize,
+    plan: &Plan<'_>,
+) -> Result<Vec<(String, &'static str, String)>> {
+    let mut rows = Vec::new();
+    let mut jobs = Vec::new();
+    for entry in chunk {
+        let name = entry.name.as_str();
+        let Some(path) = seeds.file_for(name) else {
+            rows.push((name.to_string(), "noseed", String::new()));
+            continue;
+        };
+        let refs = references(&project.targets.join(format!("{name}.obj")));
+        let translated = translator.translate(&std::fs::read_to_string(path)?, name, &refs);
+        jobs.push(Job {
+            name,
+            translated,
+            tried: HashSet::new(),
+            best: None,
+            first_error: None,
+            matched: None,
+        });
+    }
+    let batch = Batch { project, worker, work: project.seed_work.join(format!(".batch-{worker}")) };
+    let mut first: BTreeMap<usize, Vec<Attempt>> = BTreeMap::new();
+    for (job, j) in jobs.iter().enumerate() {
+        match plan.resume.get(j.name) {
+            Some((flags, transforms)) => first
+                .entry(*flags)
+                .or_default()
+                .push(Attempt { job, transforms: transforms.clone() }),
+            None => {
+                for transforms in &project.seed_variants {
+                    for flags in 0..project.variants.len() {
+                        first
+                            .entry(flags)
+                            .or_default()
+                            .push(Attempt { job, transforms: transforms.clone() });
+                    }
+                }
+            }
+        }
+    }
+    for (flags, attempts) in first {
+        batch.run(&mut jobs, attempts, flags)?;
+    }
+    let mut climbing: Vec<bool> = vec![true; jobs.len()];
+    for round in 0..project.seed_rounds {
+        let round_moves = if round == 0 { plan.moves } else { project.seed_moves.as_slice() };
+        let mut by_flags: BTreeMap<usize, Vec<Attempt>> = BTreeMap::new();
+        for (j, job) in jobs.iter().enumerate() {
+            let Some(best) = job.best.as_ref().filter(|_| job.matched.is_none() && climbing[j])
+            else {
+                continue;
+            };
+            let mut moves: Vec<String> = Vec::new();
+            for m in round_moves {
+                if m == "sites" {
+                    if best.percent >= project.seed_site_min {
+                        moves.extend(
+                            lower::sites(&best.text).into_iter().take(project.seed_site_limit),
+                        );
+                    }
+                } else if m == "order" {
+                    if best.percent >= project.seed_site_min {
+                        moves.extend(
+                            lower::order_sites(&best.text)
+                                .into_iter()
+                                .take(project.seed_move_limit),
+                        );
+                    }
+                } else {
+                    moves.push(m.clone());
+                }
+            }
+            for m in moves {
+                if best.transforms.contains(&m) {
+                    continue;
+                }
+                let mut transforms = best.transforms.clone();
+                transforms.push(m);
+                by_flags.entry(best.flags).or_default().push(Attempt { job: j, transforms });
+            }
+        }
+        if by_flags.is_empty() {
+            break;
+        }
+        let before: Vec<Option<f32>> =
+            jobs.iter().map(|j| j.best.as_ref().map(|b| b.percent)).collect();
+        for (flags, attempts) in by_flags {
+            batch.run(&mut jobs, attempts, flags)?;
+        }
+        for (j, job) in jobs.iter().enumerate() {
+            climbing[j] =
+                job.matched.is_none() && job.best.as_ref().map(|b| b.percent) != before[j];
+        }
+    }
+    for job in jobs {
+        let src = project.seed_work.join(format!("{}.c", job.name));
+        let err = project.seed_work.join(format!("{}.err", job.name));
+        if let Some(info) = job.matched {
+            let _ = std::fs::remove_file(&err);
+            rows.push((job.name.to_string(), "match", info));
+        } else if let Some(best) = job.best {
+            std::fs::write(&src, &best.text)?;
+            let _ = std::fs::remove_file(&err);
+            let flags = project.variants[best.flags].1.join(" ");
+            let label = lower::label(&best.transforms);
+            rows.push((
+                job.name.to_string(),
+                "diff",
+                format!("{:.2}\t{flags}\t{label}", best.percent),
+            ));
+        } else {
+            std::fs::write(&src, job.translated.text(&[])?)?;
+            std::fs::write(&err, job.first_error.unwrap_or_default())?;
+            rows.push((job.name.to_string(), "error", String::new()));
+        }
+    }
+    Ok(rows)
 }
 
 pub fn load_for(project: &Project) -> Option<Seeds> {

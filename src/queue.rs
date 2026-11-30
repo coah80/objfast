@@ -11,8 +11,8 @@ use crate::project::Project;
 
 const CLAIM_LIFETIME: Duration = Duration::from_secs(45 * 60);
 
-fn source_for(project: &Project, name: &str) -> PathBuf {
-    project.matched.join(format!("{name}.c"))
+fn source_for(project: &Project, name: &str) -> Option<PathBuf> {
+    project.matched_source(name)
 }
 
 pub fn ctx(project: &Project, name: &str) -> Result<i32> {
@@ -61,7 +61,7 @@ pub fn ctx(project: &Project, name: &str) -> Result<i32> {
     }
     let src = source_for(project, name);
     let attempt = project.seed_work.join(format!("{name}.c"));
-    if src.is_file() {
+    if let Some(src) = src {
         text.push_str(&format!("\n== matched source: {} ==\n", src.display()));
     } else if attempt.is_file() {
         text.push_str(&format!("\n== seed attempt to start from: {} ==\n", attempt.display()));
@@ -123,7 +123,7 @@ pub fn next(project: &Project, rest: &[String]) -> Result<i32> {
         if picked.len() >= count {
             break;
         }
-        if size < min || size > max || source_for(project, &name).is_file() {
+        if size < min || size > max || source_for(project, &name).is_some() {
             continue;
         }
         let path = claims.join(&name);

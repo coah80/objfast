@@ -10,4 +10,5 @@ publish = false
 anyhow = "1.0"
 objdiff-core = { path = "../objdiff-core", features = ["all"] }
 serde_json = "1.0"
+regex = "1"
 object = { version = "0.39.1", default-features = false, features = ["read_core", "coff", "std"] }

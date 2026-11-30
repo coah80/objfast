@@ -2,6 +2,7 @@ use std::io::Write as _;
 
 mod carve;
 mod diff;
+mod lower;
 mod manifest;
 mod project;
 mod queue;
@@ -9,14 +10,14 @@ mod seed;
 
 const USAGE: &str = "usage:
   objfast diff TARGET.obj BASE.obj SYMBOL [--base-symbol NAME] [--changed [N]] [--json]
-  objfast carve TARGET.obj OUT_DIR
-  objfast check SRC.c [SYMBOL] [--changed [N]] [--json] [--keep]
+  objfast carve TARGET.obj OUT_DIR [--names NAMES.tsv]
+  objfast check SRC.c [SYMBOL] [--changed [N]] [--json] [--keep] [--flags \"/O2 ...\"]
   objfast report [--jobs N] [--json]
-  objfast seed [--jobs N] [--limit N]
+  objfast seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...]
   objfast ctx FN
   objfast next [--claim AGENT] [--count N] [--min-size N] [--max-size N]
   objfast giveup FN [NOTE...]
-  objfast verify-carve TARGET.obj CARVED_DIR";
+  objfast verify-carve TARGET.obj CARVED_DIR [--names NAMES.tsv]";
 
 pub fn emit(text: &str) {
     let mut out = std::io::stdout().lock();
@@ -25,6 +26,25 @@ pub fn emit(text: &str) {
 }
 
 pub type Extra = Vec<(String, Option<String>)>;
+
+fn paths_and_names(
+    args: &[String],
+) -> anyhow::Result<Option<([&String; 2], Option<carve::Names>)>> {
+    let mut paths = Vec::new();
+    let mut names = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--names" {
+            let Some(file) = args.get(i + 1) else { return Ok(None) };
+            names = Some(carve::load_names(file.as_ref())?);
+            i += 2;
+        } else {
+            paths.push(&args[i]);
+            i += 1;
+        }
+    }
+    Ok(<[&String; 2]>::try_from(paths).ok().map(|p| (p, names)))
+}
 
 pub fn options(rest: &[String]) -> (Vec<String>, diff::Options, Extra) {
     let mut positional = Vec::new();
@@ -42,7 +62,7 @@ pub fn options(rest: &[String]) -> (Vec<String>, diff::Options, Extra) {
             }
             "--json" => opts.json = true,
             "--keep" => extra.push(("keep".to_string(), None)),
-            "--base-symbol" | "--jobs" => {
+            "--base-symbol" | "--jobs" | "--flags" => {
                 extra.push((rest[i][2..].to_string(), rest.get(i + 1).cloned()));
                 i += 1;
             }
@@ -76,21 +96,21 @@ fn run(args: &[String]) -> anyhow::Result<i32> {
             Ok(if outcome.exact { 0 } else { 1 })
         }
         "carve" => {
-            let [input, out] = &args[1..] else {
+            let Some(([input, out], names)) = paths_and_names(&args[1..])? else {
                 eprintln!("{USAGE}");
                 return Ok(2);
             };
-            let n = carve::carve(input.as_ref(), out.as_ref())?;
+            let n = carve::carve(input.as_ref(), out.as_ref(), names.as_ref())?;
             emit(&format!("carved {n} functions into {out}\n"));
             Ok(0)
         }
         "check" | "report" | "ctx" | "next" | "giveup" | "seed" => project::main(args),
         "verify-carve" => {
-            let [big, dir] = &args[1..] else {
+            let Some(([big, dir], names)) = paths_and_names(&args[1..])? else {
                 eprintln!("{USAGE}");
                 return Ok(2);
             };
-            let (total, bad) = diff::verify_carve(big.as_ref(), dir.as_ref())?;
+            let (total, bad) = diff::verify_carve(big.as_ref(), dir.as_ref(), names.as_ref())?;
             let mut text = format!(
                 "{} of {total} carved functions identical to the full object\n",
                 total - bad.len()

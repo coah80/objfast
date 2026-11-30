@@ -69,7 +69,14 @@ In this section, you will try fast-decomp's output for every function and keep t
    - Add `"seed_header": "seed.h"` to include a header that makes fast-decomp's C dialect compile with your compiler. [examples/xbox360-msvc/include/seed.h](examples/xbox360-msvc/include/seed.h) is one for MSVC 2010.
 1. Run `objfast seed`.
    - It prints the count of each outcome, for example `53883 functions tried: diff 40019, error 7260, match 6024, noseed 580`.
-   - Matches are written to `src/fn/`. Every attempt stays in `build/objfast/seed/`, with the compiler errors in `<symbol>.err` and every outcome in `results.tsv`.
+   - For each function it tries every text variant in `seed_variants` with the flags of `matched` and of every directory in `dirs`, and stops at the first exact match.
+   - Matches are written to `src/fn/` (or the `dirs` directory whose flags matched). The closest attempt stays in `build/objfast/seed/`, with the compiler errors in `<symbol>.err` and every outcome in `results.tsv`: symbol, outcome, percent, flags and text variant.
+   - With `seed_moves` set, it then climbs: each round tries every move on each function's best attempt and keeps the moves that raise its score. See [Seed moves](#seed-moves).
+1. Run `objfast seed --resume build/objfast/results-1.tsv` after copying `results.tsv` there, when you change a move or the header.
+   - Each function starts from the variant, flags and moves that scored best last time, so a run takes minutes instead of a full search.
+   - Add `--moves order,sites` to try only those moves in the first round. Later rounds use all of `seed_moves`.
+1. Run `objfast seed --seeds <other export>` to seed the functions still unmatched from a second fast-decomp export, for example one made with `--source-order --set-args`.
+   - Matched functions are skipped, so runs over several exports add up.
 
 ### Section IV - Match functions
 
@@ -93,14 +100,14 @@ In this section, you will run the loop that a person or an agent repeats for eac
 | `diff TARGET.obj BASE.obj SYMBOL [--base-symbol NAME] [--changed [N]] [--json]` | Diffs one symbol of two objects | 0 match, 1 differs |
 | `carve TARGET.obj OUT_DIR` | Writes one COFF object per function section, and `manifest.tsv` | 0 |
 | `verify-carve TARGET.obj CARVED_DIR` | Checks every carved function against the full object | 0 all identical, 1 otherwise |
-| `check SRC.c [SYMBOL] [--changed [N]] [--json] [--keep]` | Compiles one source and diffs its functions | 0 all match, 1 differs, 2 compile error |
+| `check SRC.c [SYMBOL] [--flags "..."] [--changed [N]] [--json] [--keep]` | Compiles one source and diffs its functions | 0 all match, 1 differs, 2 compile error |
 | `report [--jobs N] [--json]` | Compiles and diffs every source, writes `progress` | 0 |
-| `seed [--jobs N] [--limit N]` | Compiles fast-decomp's C for every unmatched function, keeps matches | 0 |
+| `seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...]` | Compiles fast-decomp's C for every unmatched function, climbs with `seed_moves`, keeps matches | 0 |
 | `ctx SYMBOL` | Prints everything needed to work on one function | 0 |
 | `next [--claim NAME] [--count N] [--min-size N] [--max-size N]` | Lists the next unmatched functions, smallest first; claims them with `--claim` | 0, or 1 when none is left |
 | `giveup SYMBOL [NOTE...]` | Marks a function as given up, with a note | 0 |
 
-Every command exits 2 on bad usage or an error it cannot recover from, and prints `objfast: <what>` to standard error. `--keep` keeps the compiled object in `out`. `--json` prints one JSON object per function instead of rows.
+Every command exits 2 on bad usage or an error it cannot recover from, and prints `objfast: <what>` to standard error. `--keep` keeps the compiled object in `out`. `--json` prints one JSON object per function instead of rows. `--flags "/O1 /Os"` compiles with those flags instead of the configured ones, to try another setting without editing `objfast.json`.
 
 ## Configuration
 
@@ -115,6 +122,7 @@ Every command exits 2 on bad usage or an error it cannot recover from, and print
 | `targets` | required | The carved objects and their `manifest.tsv` |
 | `src` | `src` | Where `report` looks for `.c` and `.cpp` files |
 | `matched` | `src/fn` | Where `seed` writes matches, and where `next` and `ctx` look for them |
+| `dirs` | `{}` | More source directories with their own flags: `{ "src/o1": ["/O1"] }`. Files there compile with those flags. `seed` tries every directory's flags and writes a match to the directory whose flags matched. |
 | `out` | `build/objfast/obj` | Compiled objects |
 | `tmp` | `build/objfast/tmp` | One private temporary directory per compile |
 | `progress` | `build/objfast/progress.json` | Written by `report` |
@@ -123,6 +131,36 @@ Every command exits 2 on bad usage or an error it cannot recover from, and print
 | `symbols` | none | A decomp-toolkit `symbols.txt`, for function names and global symbols |
 | `seed_header` | none | A header `seed` includes at the top of every attempt |
 | `seed_work` | `build/objfast/seed` | `seed`'s attempts, errors and `results.tsv` |
+| `seed_variants` | `[[]]` | Text variants `seed` tries for each function, in order. `[]` is fast-decomp's C as translated. `["narrow"]` turns 64-bit integer types into 32-bit ones, for 32-bit targets where fast-decomp keeps 64-bit registers. `["narrow", "float"]` also turns `double` into `float`. |
+| `compile_batch` | none | A compiler command that takes many sources at once. `{srcs}` is replaced by the sources and `{out}` by the object directory. `seed` compiles 32 files per call with it. |
+| `seed_moves` | `[]` | The moves `seed` climbs with, see [Seed moves](#seed-moves) |
+| `seed_rounds` | `2` | How many climbing rounds `seed` runs. A function stops climbing when a round does not raise its score. |
+| `seed_site_min` | `0` | The score a function needs before `sites` and `order` moves are tried on it |
+| `seed_site_limit` | `48` | The most `sites` moves tried on one function per round |
+| `seed_move_limit` | `64` | The most `order` moves tried on one function per round |
+
+### Seed moves
+
+A move is one rewrite of a function's text. `seed` adds one move at a time to the best attempt and keeps it when the score goes up. Listed in `seed_moves` by name:
+
+| Move | What it changes |
+| --- | --- |
+| `narrow` | 64-bit integer types become 32-bit |
+| `float` | `double` becomes `float` |
+| `signed` | `uint32_t` becomes `int32_t` |
+| `cmp-up`, `cmp-down` | `x < 6` becomes `x <= 5`, and the reverse |
+| `neg-const` | A compare with a constant above `0x7fffffff` compares as signed |
+| `return-this` | A function that ends with its first argument still in place returns it |
+| `void-ret` | The function returns nothing; a returned call stays as a statement |
+| `noarg-param` | An argument the callee does not read becomes the caller's own parameter at that position |
+| `trim-args` | Trailing arguments that only pass registers through are dropped |
+| `shadow-param` | A local that fast-decomp made for a parameter's home slot becomes the parameter, so `&param` lands in the home slot |
+| `drop-unused` | Unused local arrays are removed |
+| `reverse-locals` | Local arrays are declared in reverse order, which changes their stack offsets |
+| `sites` | Per-place moves: `cmp@N` flips one constant compare, `swap@N` swaps the operands of one `+ * & \| ^ == !=`, `sign@NAME` changes one variable's signedness, `flip@N` changes one type |
+| `order` | Per-statement moves: `move@A:B` moves the simple statement on line A to line B (within 4 lines), `inline@NAME` replaces a temporary assigned once with its expression |
+
+The order of independent statements changes which registers MSVC picks, so `order` matches functions whose only difference is register choice. Every kept file still has to compile to the exact bytes, so a move can't make a wrong match.
 
 `manifest.tsv` has one line per carved section: symbol, size in hex, path, and `function` or `label`. Only `function` lines count toward progress. Targets made by another tool work too, as long as each one is `<symbol>.obj` in `targets` and is listed in the manifest.
 
@@ -165,5 +203,6 @@ Run the command from inside the project, or create `objfast.json` at its root.
 ## Limits
 
 - `carve` reads COFF only. For ELF projects, make per-function targets with another tool and write the manifest yourself.
-- `seed` translates fast-decomp's C: function and global names, the header. Making it compile with your compiler is the `seed_header`'s job, and functions that use 128-bit vector types or unresolved arguments do not compile.
+- `seed` translates fast-decomp's C: function and global names, the header, and idioms that are plain C on the target. A float-to-integer conversion that fast-decomp spells out with a NaN check becomes a cast, a compiler-inserted trap on a zero divisor becomes a plain division, a carry mask becomes a `?:`, `rol32(clz32(x - k), 27) & 1` becomes `k == x`, and a word doubled into 64 bits for a rotate-and-mask becomes a 32-bit mask.
+- Making the rest compile with your compiler is the `seed_header`'s job: define fast-decomp's helpers (`rol32`, `as_u32`, `f64_fma`...) with your compiler's intrinsics so each one compiles to the instruction it came from. Functions that use 128-bit vector types or unresolved arguments do not compile.
 - Claims are files. Every agent must share the same project directory.

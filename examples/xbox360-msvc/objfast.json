@@ -1,9 +1,16 @@
 {
   "compile": ["tools/wibo", "compilers/xdk/bin/win32/cl.exe", "/nologo", "/c", "{flags}", "/Iinclude", "/Fo{obj}", "{src}"],
   "flags": ["/O2"],
+  "dirs": { "src/o1": ["/O1"] },
   "env": { "TMP": "{tmp}", "TEMP": "{tmp}" },
   "targets": "build/fn",
   "seeds": "build/fast-decomp",
   "symbols": "config/symbols.txt",
-  "seed_header": "seed.h"
+  "seed_header": "seed.h",
+  "seed_variants": [["prototypes"], ["prototypes", "narrow"], ["prototypes", "narrow", "float"]],
+  "compile_batch": ["tools/wibo", "compilers/xdk/bin/win32/cl.exe", "/nologo", "/c", "{flags}", "/Iinclude", "/Fo{out}/", "{srcs}"],
+  "seed_moves": ["shadow-param", "return-this", "signed", "neg-const", "noarg-param", "trim-args", "void-ret", "drop-unused", "reverse-locals", "cmp-up", "cmp-down", "float", "narrow", "sites", "order"],
+  "seed_rounds": 6,
+  "seed_site_min": 90,
+  "seed_site_limit": 128
 }
