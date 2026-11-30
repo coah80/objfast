@@ -1164,6 +1164,32 @@ fn float_stores(text: &str) -> String {
     format!("{}{rest}", &text[..body])
 }
 
+static CALL_THEN_RETURN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^([ \t]+)((?:fn_\w+|\(\(fn_t\)[^;\n]+\))\(((?:\([\w *]+\))?(a\d+))(?:, [^;\n]*)?\))(?: /\* likely \*/)?;\n[ \t]+return (\([\w *]+\))?(a\d+);").unwrap()
+});
+
+fn return_call(text: &str) -> String {
+    let body = body_start(text);
+    if text[..body].trim_end_matches(['{', '\n']).rsplit('\n').next().is_some_and(|l| l.starts_with("void ") && !l.starts_with("void *")) {
+        return text.to_string();
+    }
+    let rest = CALL_THEN_RETURN.replace_all(&text[body..], |c: &Captures| {
+        if c[4] != c[6] {
+            return c[0].to_string();
+        }
+        format!("{}return {}{};", &c[1], c.get(5).map_or("", |m| m.as_str()), &c[2])
+    });
+    format!("{}{rest}", &text[..body])
+}
+
+fn plain_params(text: &str) -> String {
+    let body = body_start(text);
+    let head = &text[..body];
+    let signature = head.trim_end_matches(['{', '\n']).rfind('\n').map_or(0, |i| i + 1);
+    let line = NARROW_PARAM.replace_all(&head[signature..], "${1}uint32_t $3");
+    format!("{}{line}{}", &head[..signature], &text[body..])
+}
+
 static NARROW_PARAM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([(,] ?)(u?int(?:8|16)_t) (a\d+)\b").unwrap());
 
@@ -1837,13 +1863,14 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 33] = [
+const ORDER: [&str; 35] = [
     "shadow-param",
     "entry-params",
     "stack-params",
     "wide-args",
     "widen-params",
     "float-stores",
+    "plain-params",
     "copy-struct",
     "counted",
     "counted-u",
@@ -1856,6 +1883,7 @@ const ORDER: [&str; 33] = [
     "cmp-down",
     "return-this",
     "chain-this",
+    "return-call",
     "neg-const",
     "noarg-param",
     "merge-locals",
@@ -1905,6 +1933,8 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "wide-args" => wide_args(&text),
             "widen-params" => widen_params(&text),
             "float-stores" => float_stores(&text),
+            "plain-params" => plain_params(&text),
+            "return-call" => return_call(&text),
             "copy-struct" => crate::loops::copy_structs(&text),
             "counted" => crate::loops::counted(&text, false),
             "counted-u" => crate::loops::counted(&text, true),
@@ -1985,7 +2015,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Err(_) => bail!("bad type site {other:?}"),
             },
             other => bail!(
-                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME)"
+                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, plain-params, return-call, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME)"
             ),
         };
     }
@@ -2019,6 +2049,20 @@ mod tests {
         assert_eq!(
             lower("    x = ((((uint64_t)v31 << 32) | v31) & 8) | y;\n"),
             "    x = ((v31 & 0x8)) | y;\n"
+        );
+    }
+
+    #[test]
+    fn calls_returning_their_first_argument_return_the_call() {
+        assert_eq!(
+            return_call("void *f(struct s *a1, uint64_t a2)\n{\n    fn_82AF98F0((uint32_t)a1, 78, a2) /* likely */;\n    return (void *)a1;\n}\n"),
+            "void *f(struct s *a1, uint64_t a2)\n{\n    return (void *)fn_82AF98F0((uint32_t)a1, 78, a2);\n}\n"
+        );
+        let other = "void *f(void *a1, void *a2)\n{\n    g(a2);\n    return (void *)a1;\n}\n";
+        assert_eq!(return_call(other), other);
+        assert_eq!(
+            plain_params("uint32_t f(uint16_t a1, uint8_t a2)\n{\n    return g(a1, a2);\n}\n"),
+            "uint32_t f(uint32_t a1, uint32_t a2)\n{\n    return g(a1, a2);\n}\n"
         );
     }
 
