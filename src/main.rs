@@ -13,7 +13,7 @@ const USAGE: &str = "usage:
   objfast carve TARGET.obj OUT_DIR [--names NAMES.tsv]
   objfast check SRC.c [SYMBOL] [--changed [N]] [--json] [--keep] [--flags \"/O2 ...\"]
   objfast report [--jobs N] [--json]
-  objfast seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...]
+  objfast seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...] [--from DIR]
   objfast ctx FN
   objfast next [--claim AGENT] [--count N] [--min-size N] [--max-size N]
   objfast giveup FN [NOTE...]

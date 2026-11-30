@@ -534,6 +534,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
     let mut limit = usize::MAX;
     let mut seeds_dir = project.seeds.clone();
     let mut resume_from = None;
+    let mut from = HashMap::new();
     let mut moves = project.seed_moves.clone();
     let mut i = 0;
     while i < args.len() {
@@ -543,6 +544,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
             "--limit" => limit = value.parse()?,
             "--seeds" => seeds_dir = Some(PathBuf::from(value)),
             "--resume" => resume_from = Some(PathBuf::from(value)),
+            "--from" => ready_sources(Path::new(value), &mut from)?,
             "--moves" => {
                 moves = value.split(',').filter(|m| !m.is_empty()).map(String::from).collect()
             }
@@ -606,13 +608,17 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
     for (dir, _) in &project.variants {
         std::fs::create_dir_all(dir)?;
     }
-    let todo: Vec<_> =
-        entries.iter().filter(|e| project.matched_source(&e.name).is_none()).take(limit).collect();
+    let todo: Vec<_> = entries
+        .iter()
+        .filter(|e| project.matched_source(&e.name).is_none())
+        .filter(|e| from.is_empty() || from.contains_key(&e.name))
+        .take(limit)
+        .collect();
     let resume = match &resume_from {
         Some(path) => load_resume(project, path)?,
         None => HashMap::new(),
     };
-    let plan = Plan { moves: &moves, resume: &resume };
+    let plan = Plan { moves: &moves, resume: &resume, from: &from };
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(todo.len()));
     std::thread::scope(|scope| -> Result<()> {
@@ -638,6 +644,17 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         Ok(())
     })?;
     let mut results = results.into_inner().unwrap();
+    let mut kept = String::new();
+    if !from.is_empty() {
+        let done: HashSet<&str> = results.iter().map(|(name, _, _)| name.as_str()).collect();
+        let old = std::fs::read_to_string(project.seed_work.join("results.tsv")).unwrap_or_default();
+        for line in old.lines() {
+            if !line.split('\t').next().is_some_and(|name| done.contains(name)) {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+    }
     results.sort();
     let mut tsv = String::new();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -645,7 +662,8 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         *counts.entry(status).or_default() += 1;
         let _ = writeln!(tsv, "{name}\t{status}\t{info}");
     }
-    std::fs::write(project.seed_work.join("results.tsv"), tsv)?;
+    kept.push_str(&tsv);
+    std::fs::write(project.seed_work.join("results.tsv"), kept)?;
     let summary: Vec<String> = counts.iter().map(|(k, v)| format!("{k} {v}")).collect();
     crate::emit(&format!(
         "{} functions tried: {}; matched sources in {}, attempts in {}\n",
@@ -759,6 +777,21 @@ impl Batch<'_> {
 struct Plan<'a> {
     moves: &'a [String],
     resume: &'a HashMap<String, (usize, Vec<String>)>,
+    from: &'a HashMap<String, PathBuf>,
+}
+
+fn ready_sources(dir: &Path, out: &mut HashMap<String, PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            ready_sources(&path, out)?;
+        } else if path.extension().is_some_and(|e| e == "c")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            out.insert(stem.to_string(), path);
+        }
+    }
+    Ok(())
 }
 
 fn load_resume(project: &Project, path: &Path) -> Result<HashMap<String, (usize, Vec<String>)>> {
@@ -794,12 +827,16 @@ fn seed_batch(
     let mut jobs = Vec::new();
     for entry in chunk {
         let name = entry.name.as_str();
-        let Some(path) = seeds.file_for(name) else {
-            rows.push((name.to_string(), "noseed", String::new()));
-            continue;
+        let translated = if let Some(ready) = plan.from.get(name) {
+            Translated { head: std::fs::read_to_string(ready)?, prototypes: String::new(), body: String::new() }
+        } else {
+            let Some(path) = seeds.file_for(name) else {
+                rows.push((name.to_string(), "noseed", String::new()));
+                continue;
+            };
+            let (refs, anchors) = references_and_anchors(&project.targets.join(format!("{name}.obj")));
+            translator.translate(&std::fs::read_to_string(path)?, name, &refs, &anchors)
         };
-        let (refs, anchors) = references_and_anchors(&project.targets.join(format!("{name}.obj")));
-        let translated = translator.translate(&std::fs::read_to_string(path)?, name, &refs, &anchors);
         jobs.push(Job {
             name,
             translated,

@@ -75,6 +75,7 @@ In this section, you will try fast-decomp's output for every function and keep t
 1. Run `objfast seed --resume build/objfast/results-1.tsv` after copying `results.tsv` there, when you change a move or the header.
    - Each function starts from the moves that scored best last time, tried with every flag set next to the plain `seed_variants`, so a run takes minutes instead of a full search and a new export still gets every flag set.
    - Add `--moves order,sites` to try only those moves in the first round. Later rounds use all of `seed_moves`.
+1. Run `objfast seed --from DIR` to climb from C files that are already close, such as an agent's or a person's work: every `<symbol>.c` under `DIR` (searched recursively) is compiled as written and climbed with the same moves, and its rows replace that symbol's rows in `results.tsv`.
 1. Run `objfast seed --seeds <other export>` to seed the functions still unmatched from a second fast-decomp export, for example one made with `--source-order --set-args`.
    - Matched functions are skipped, so runs over several exports add up.
 
@@ -102,7 +103,7 @@ In this section, you will run the loop that a person or an agent repeats for eac
 | `verify-carve TARGET.obj CARVED_DIR` | Checks every carved function against the full object | 0 all identical, 1 otherwise |
 | `check SRC.c [SYMBOL] [--flags "..."] [--changed [N]] [--json] [--keep]` | Compiles one source and diffs its functions | 0 all match, 1 differs, 2 compile error |
 | `report [--jobs N] [--json]` | Compiles and diffs every source, writes `progress` | 0 |
-| `seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...]` | Compiles fast-decomp's C for every unmatched function, climbs with `seed_moves`, keeps matches | 0 |
+| `seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...] [--from DIR]` | Compiles fast-decomp's C for every unmatched function, climbs with `seed_moves`, keeps matches | 0 |
 | `ctx SYMBOL` | Prints everything needed to work on one function | 0 |
 | `next [--claim NAME] [--count N] [--min-size N] [--max-size N]` | Lists the next unmatched functions, smallest first; claims them with `--claim` | 0, or 1 when none is left |
 | `giveup SYMBOL [NOTE...]` | Marks a function as given up, with a note | 0 |
