@@ -81,15 +81,14 @@ struct Translator {
     literals: HashMap<u64, String>,
 }
 
-fn load_strings(seeds: &Path) -> HashMap<String, Vec<u64>> {
-    let mut out: HashMap<String, Vec<u64>> = HashMap::new();
-    let Ok(text) = std::fs::read_to_string(seeds.join("strings.tsv")) else { return out };
+fn load_strings(file: &Path, out: &mut HashMap<String, Vec<u64>>) {
+    let Ok(text) = std::fs::read_to_string(file) else { return };
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
     let (Some(address), Some(literal)) =
         (header.iter().position(|h| *h == "address"), header.iter().position(|h| *h == "text"))
     else {
-        return out;
+        return;
     };
     for line in lines {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -99,7 +98,6 @@ fn load_strings(seeds: &Path) -> HashMap<String, Vec<u64>> {
             out.entry(t.to_string()).or_default().push(a);
         }
     }
-    out
 }
 
 fn references(obj: &Path) -> HashSet<String> {
@@ -537,7 +535,11 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
     let wants_prototypes = project.seed_variants.iter().flatten().any(|t| t == "prototypes");
     let prototypes =
         if wants_prototypes { load_prototypes(&seeds, &names, jobs) } else { HashMap::new() };
-    let strings = load_strings(&seeds.dir);
+    let mut strings = HashMap::new();
+    load_strings(&seeds.dir.join("strings.tsv"), &mut strings);
+    if let Some(file) = &project.seed_strings {
+        load_strings(file, &mut strings);
+    }
     let translator = Translator {
         names,
         by_address,

@@ -130,6 +130,7 @@ Every command exits 2 on bad usage or an error it cannot recover from, and print
 | `seeds` | none | A fast-decomp export directory (`index.tsv`, `globals.h`, `globals.tsv`) |
 | `symbols` | none | A decomp-toolkit `symbols.txt`, for function names and global symbols |
 | `seed_header` | none | A header `seed` includes at the top of every attempt |
+| `seed_strings` | none | An extra TSV with `address` and `text` columns (a C string literal) for strings the export's `strings.tsv` leaves out, such as short ones |
 | `seed_work` | `build/objfast/seed` | `seed`'s attempts, errors and `results.tsv` |
 | `seed_variants` | `[[]]` | Text variants `seed` tries for each function, in order. `[]` is fast-decomp's C as translated. `["narrow"]` turns 64-bit integer types into 32-bit ones, for 32-bit targets where fast-decomp keeps 64-bit registers. `["narrow", "float"]` also turns `double` into `float`. |
 | `compile_batch` | none | A compiler command that takes many sources at once. `{srcs}` is replaced by the sources and `{out}` by the object directory. `seed` compiles 32 files per call with it. |

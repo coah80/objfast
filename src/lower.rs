@@ -533,6 +533,7 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend((0..zero_tests(text).len()).map(|i| format!("nz@{i}")));
     out.extend((0..masks(text).len()).map(|i| format!("mask@{i}")));
     out.extend((0..arms(text).len()).map(|i| format!("arm@{i}")));
+    out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
     let mut names = BTreeSet::new();
     for c in FIELD.captures_iter(text) {
         names.insert(c[1].to_string());
@@ -1206,6 +1207,51 @@ fn arm_stores(text: &str, sorted: bool) -> String {
     text
 }
 
+static GROWABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^([ \t]*)(?:struct \{ (.*) \} (local_\w+)|(u?int(?:8|16|32|64)_t|float|double) (local_(\w+))(?:\[(\d+)\])?);$").unwrap()
+});
+
+fn growable(text: &str) -> Vec<regex::Captures<'_>> {
+    let body = body_start(text);
+    GROWABLE
+        .captures_iter(text)
+        .filter(|c| c.get(0).unwrap().start() >= body)
+        .filter(|c| {
+            c.get(2).is_some() || c.get(7).is_some() || text.contains(&format!("&{}", &c[5]))
+        })
+        .collect()
+}
+
+fn grow(text: &str, site: usize, bytes: u64) -> String {
+    let Some(c) = growable(text).into_iter().nth(site) else { return text.to_string() };
+    let whole = c.get(0).unwrap();
+    let indent = &c[1];
+    let pad = format!("uint8_t _g{site}[{bytes}];");
+    if let (Some(fields), Some(name)) = (c.get(2), c.get(3)) {
+        let decl = format!("{indent}struct {{ {} {pad} }} {};", fields.as_str(), name.as_str());
+        return format!("{}{decl}{}", &text[..whole.start()], &text[whole.end()..]);
+    }
+    let (kind, name, tag) = (&c[4], &c[5], &c[6]);
+    let unit = match kind {
+        "uint8_t" | "int8_t" => 1,
+        "uint16_t" | "int16_t" => 2,
+        "uint32_t" | "int32_t" | "float" => 4,
+        _ => 8,
+    };
+    if let Some(count) = c.get(7).and_then(|n| n.as_str().parse::<u64>().ok()) {
+        let decl = format!("{indent}{kind} {name}[{}];", count + bytes / unit);
+        return format!("{}{decl}{}", &text[..whole.start()], &text[whole.end()..]);
+    }
+    let decl = format!("{indent}struct {{ {kind} f{tag}; {pad} }} {name};");
+    let word = Regex::new(&format!(r"\b{name}\b")).unwrap();
+    let field = format!("{name}.f{tag}");
+    format!(
+        "{}{decl}{}",
+        word.replace_all(&text[..whole.start()], field.as_str()),
+        word.replace_all(&text[whole.end()..], field.as_str())
+    )
+}
+
 static LOCAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?m)^[ \t]+(u?int(?:8|16|32|64)_t|float|double) local_([0-9a-f]+)(?:\[(\d+)\])?;\n",
@@ -1275,7 +1321,7 @@ fn layout(group: &[&Local]) -> Option<String> {
         }
         at = offset + size;
     }
-    Some(format!("struct {{ {} }} local_{};\n", fields.join(" "), group[0].name))
+    Some(format!("    struct {{ {} }} local_{};\n", fields.join(" "), group[0].name))
 }
 
 fn merge_locals(text: &str, all: bool) -> String {
@@ -1423,6 +1469,14 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             other if other.starts_with("mask@") => match other[5..].parse() {
                 Ok(site) => mask_cast(&text, site),
                 Err(_) => bail!("bad mask site {other:?}"),
+            },
+            other if other.starts_with("grow2@") => match other[6..].parse() {
+                Ok(site) => grow(&text, site, 32),
+                Err(_) => bail!("bad grow site {other:?}"),
+            },
+            other if other.starts_with("grow@") => match other[5..].parse() {
+                Ok(site) => grow(&text, site, 16),
+                Err(_) => bail!("bad grow site {other:?}"),
             },
             other if other.starts_with("arm@") => match other[4..].parse() {
                 Ok(site) => swap_arms(&text, site),
@@ -1585,6 +1639,26 @@ mod tests {
     }
 
     #[test]
+    fn grow_pads_locals() {
+        let text = "int f(void)\n{\n    struct { uint32_t f40; uint32_t f3c; } local_40;\n    uint8_t local_30[8];\n    uint32_t local_20;\n    uint32_t local_1c;\n\n    g(&local_40.f40, local_30, &local_20);\n    return local_20 + local_1c;\n}\n";
+        assert_eq!(growable(text).len(), 3);
+        assert!(
+            grow(text, 0, 16).contains(
+                "    struct { uint32_t f40; uint32_t f3c; uint8_t _g0[16]; } local_40;\n"
+            )
+        );
+        assert!(grow(text, 1, 32).contains("    uint8_t local_30[40];\n"));
+        let scalar = grow(text, 2, 16);
+        assert!(
+            scalar.contains("    struct { uint32_t f20; uint8_t _g2[16]; } local_20;\n"),
+            "{scalar}"
+        );
+        assert!(scalar.contains(
+            "g(&local_40.f40, local_30, &local_20.f20);\n    return local_20.f20 + local_1c;"
+        ));
+    }
+
+    #[test]
     fn local_moves_leave_struct_pads() {
         let text = "struct a {\n    uint8_t _pad_0x0[4];\n    uint32_t f0x4_32;\n};\nstruct b {\n    uint8_t _pad_0x0[2000];\n    uint32_t f0x7d0_32;\n};\nint f(void)\n{\n    uint8_t local_40[8];\n    uint8_t local_30[16];\n\n    return g(local_30);\n}\n";
         let reversed = reverse_locals(text);
@@ -1611,7 +1685,7 @@ mod tests {
     fn merge_locals_rebuilds_the_struct() {
         let text = "int f(int a2)\n{\n    uint32_t v1;\n    uint32_t local_30;\n    uint32_t local_2c;\n    uint8_t local_24;\n    uint32_t local_20;\n\n    local_30 = 1;\n    local_2c = 2;\n    local_24 = 3;\n    local_20 = 4;\n    return g(&local_30);\n}\n";
         let out = merge_locals(text, false);
-        assert!(out.contains("struct { uint32_t f30; uint32_t f2c; uint8_t _pc[4]; uint8_t f24; uint8_t _p10[3]; uint32_t f20; } local_30;\n"), "{out}");
+        assert!(out.contains("    struct { uint32_t f30; uint32_t f2c; uint8_t _pc[4]; uint8_t f24; uint8_t _p10[3]; uint32_t f20; } local_30;\n"), "{out}");
         assert!(out.contains("local_30.f2c = 2;"));
         assert!(out.contains("g(&local_30.f30)"));
         assert!(!out.contains("uint32_t local_2c;"));

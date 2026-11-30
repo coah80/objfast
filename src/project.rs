@@ -27,6 +27,7 @@ pub struct Project {
     pub seeds: Option<PathBuf>,
     pub symbols: Option<PathBuf>,
     pub seed_header: Option<String>,
+    pub seed_strings: Option<PathBuf>,
     pub seed_work: PathBuf,
     pub seed_variants: Vec<Vec<String>>,
     pub seed_moves: Vec<String>,
@@ -113,6 +114,7 @@ impl Project {
             seeds: optional("seeds"),
             symbols: optional("symbols"),
             seed_header: v["seed_header"].as_str().map(String::from),
+            seed_strings: optional("seed_strings"),
             seed_work: path("seed_work", Some("build/objfast/seed"))?,
             seed_variants: match v["seed_variants"].as_array() {
                 Some(list) => list.iter().map(strings).collect(),
