@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
@@ -530,9 +531,12 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend((0..swaps(text).len()).map(|i| format!("swap@{i}")));
     let compares = compares(text).len();
     out.extend((0..compares).flat_map(|i| [format!("scmp@{i}"), format!("ucmp@{i}")]));
-    out.extend((0..zero_tests(text).len()).map(|i| format!("nz@{i}")));
+    out.extend((0..zero_tests(text).len()).flat_map(|i| [format!("nz@{i}"), format!("one@{i}")]));
     out.extend((0..masks(text).len()).map(|i| format!("mask@{i}")));
     out.extend((0..arms(text).len()).map(|i| format!("arm@{i}")));
+    out.extend(hoist_sites(text, true).into_iter().map(|i| format!("hoist@{i}")));
+    out.extend(hoist_sites(text, false).into_iter().map(|i| format!("hoistelse@{i}")));
+    out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
     out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
     let mut names = BTreeSet::new();
     for c in FIELD.captures_iter(text) {
@@ -975,6 +979,13 @@ fn flip_zero_test(text: &str, site: usize) -> String {
     format!("{}{op}{}", &text[..start], &text[end..])
 }
 
+fn one_test(text: &str, site: usize) -> String {
+    let Some(&(start, end)) = zero_tests(text).get(site) else { return text.to_string() };
+    let Some(rest) = text[end..].strip_prefix(" 0") else { return text.to_string() };
+    let op = if matches!(&text[start..end], "==" | "<=") { "< 1" } else { ">= 1" };
+    format!("{}{op}{rest}", &text[..start])
+}
+
 static NARROW_ARG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\w\(|, )\(u?int(?:8|16)_t\)").unwrap());
 
@@ -1097,6 +1108,180 @@ fn swap_arms(text: &str, site: usize) -> String {
     out.extend(lines[head + 1..middle].iter().map(|l| l.to_string()));
     out.extend(lines[end..].iter().map(|l| l.to_string()));
     out.join("\n")
+}
+
+static ARM_SET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([ \t]+)(\w+) = ((?:\(\w+\) ?)*(?:0x[0-9a-fA-F]+[uUlL]*|-?\d+[uUlL]*|\w+));$").unwrap());
+
+fn mentions(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(i, _)| {
+        let before = line[..i].chars().next_back();
+        let after = line[i + name.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+fn hoistable(lines: &[&str], (head, middle, end): (usize, usize, usize), from_then: bool) -> bool {
+    let Some(c) = BRANCH.captures(lines[head]) else { return false };
+    if c[2].starts_with('}') || middle < head + 2 || end < middle + 2 {
+        return false;
+    }
+    let inner = format!("{}    ", &c[1]);
+    let (Some(a), Some(b)) = (ARM_SET.captures(lines[middle - 1]), ARM_SET.captures(lines[end - 1])) else {
+        return false;
+    };
+    if a[1] != *inner || b[1] != *inner || a[2] != b[2] {
+        return false;
+    }
+    let name = &a[2];
+    let moved = if from_then { &a[3] } else { &b[3] };
+    let source = moved.trim_start_matches(|ch: char| ch == '(' || ch == ' ').rsplit([')', ' ']).next().unwrap_or("");
+    let plain = source.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_');
+    if plain && source == name {
+        return false;
+    }
+    (head..=end).filter(|&j| j != middle - 1 && j != end - 1).all(|j| {
+        !mentions(lines[j], name)
+            && !(plain && ARM_SET.captures(lines[j]).is_some_and(|s| &s[2] == source))
+            && !(plain && lines[j].contains(&format!("{source} =")))
+    })
+}
+
+fn hoist_sites(text: &str, from_then: bool) -> Vec<usize> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    arms(text)
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, site)| hoistable(&lines, site, from_then))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn hoist(text: &str, site: usize, from_then: bool) -> String {
+    let Some(&(head, middle, end)) = arms(text).get(site) else { return text.to_string() };
+    let lines: Vec<&str> = text.split('\n').collect();
+    if !hoistable(&lines, (head, middle, end), from_then) {
+        return text.to_string();
+    }
+    let Some(c) = BRANCH.captures(lines[head]) else { return text.to_string() };
+    let indent = &c[1];
+    let moved = if from_then { middle - 1 } else { end - 1 };
+    let mut out: Vec<String> = lines[..head].iter().map(|l| l.to_string()).collect();
+    out.push(format!("{indent}{}", lines[moved].trim_start()));
+    let then_arm: Vec<&str> = (head + 1..middle).filter(|&j| j != moved).map(|j| lines[j]).collect();
+    let else_arm: Vec<&str> = (middle + 1..end).filter(|&j| j != moved).map(|j| lines[j]).collect();
+    if then_arm.is_empty() {
+        out.push(format!("{}{}{}{}", indent, &c[2], negate(&c[3]), &c[4]));
+        out.extend(else_arm.iter().map(|l| l.to_string()));
+    } else {
+        out.push(lines[head].to_string());
+        out.extend(then_arm.iter().map(|l| l.to_string()));
+        if !else_arm.is_empty() {
+            out.push(lines[middle].to_string());
+            out.extend(else_arm.iter().map(|l| l.to_string()));
+        }
+    }
+    out.extend(lines[end..].iter().map(|l| l.to_string()));
+    out.join("\n")
+}
+
+fn hoist_all(text: &str, from_then: bool) -> String {
+    let mut text = text.to_string();
+    for _ in 0..16 {
+        let Some(&site) = hoist_sites(&text, from_then).first() else { break };
+        let next = hoist(&text, site, from_then);
+        if next == text {
+            break;
+        }
+        text = next;
+    }
+    text
+}
+
+static CALL_OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfn_[0-9A-F]{8}\(").unwrap());
+static LOAD_ARG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\(uint32_t\))?(?:\w+->f0x[0-9a-f]+_32|\*\(uint32_u \*\)(?:\w+|\(\w+ \+ \d+\)))$").unwrap()
+});
+static STATEMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([ \t]+)([^ \t}].*;|if \(.*\) \{)$").unwrap());
+static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]+(\w+) = ").unwrap());
+static V_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bv(\d+)\b").unwrap());
+
+fn load_args(text: &str) -> Vec<(usize, usize)> {
+    let body = body_start(text);
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for m in CALL_OPEN.find_iter(&text[body..]) {
+        let open = body + m.end() - 1;
+        let Some(close) = matching(bytes, open) else { continue };
+        let line_start = text[..open].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[open..].find('\n').map_or(text.len(), |i| open + i);
+        if !STATEMENT.is_match(&text[line_start..line_end]) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut start = open + 1;
+        for i in open + 1..=close {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' if depth > 0 => depth -= 1,
+                b',' | b')' if depth == 0 => {
+                    let arg = &text[start..i];
+                    let lead = arg.len() - arg.trim_start().len();
+                    if LOAD_ARG.is_match(arg.trim()) {
+                        out.push((start + lead, start + lead + arg.trim().len()));
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn preload(text: &str, site: usize, earlier: bool) -> String {
+    let Some(&(s, e)) = load_args(text).get(site) else { return text.to_string() };
+    let arg = &text[s..e];
+    let line_start = text[..s].rfind('\n').map_or(0, |i| i + 1);
+    let Some(c) = STATEMENT.captures(&text[line_start..text[s..].find('\n').map_or(text.len(), |i| s + i)]) else {
+        return text.to_string();
+    };
+    let indent = c[1].to_string();
+    let mut at = line_start;
+    if earlier {
+        let Some(prev_end) = line_start.checked_sub(1) else { return text.to_string() };
+        let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+        let prev = &text[prev_start..prev_end];
+        let same_indent = prev.strip_prefix(indent.as_str()).is_some_and(|r| !r.starts_with([' ', '\t', '}']));
+        if !same_indent || !prev.ends_with(';') || prev.trim_start().starts_with("return") {
+            return text.to_string();
+        }
+        if ASSIGNED.captures(prev).is_some_and(|a| mentions(arg, &a[1])) {
+            return text.to_string();
+        }
+        at = prev_start;
+    }
+    let next = V_NAME.captures_iter(text).filter_map(|c| c[1].parse::<u32>().ok()).max().map_or(1, |n| n + 1);
+    let name = format!("v{next}");
+    let mut out = String::with_capacity(text.len() + 64);
+    let body = body_start(text);
+    out.push_str(&text[..body]);
+    let _ = writeln!(out, "    uint32_t {name};");
+    out.push_str(&text[body..at]);
+    let _ = writeln!(out, "{indent}{name} = {arg};");
+    out.push_str(&text[at..s]);
+    out.push_str(&name);
+    out.push_str(&text[e..]);
+    out
+}
+
+fn preload_all(text: &str) -> String {
+    let mut text = text.to_string();
+    for site in (0..load_args(&text).len()).rev() {
+        text = preload(&text, site, false);
+    }
+    text
 }
 
 static TEMP_SET: LazyLock<Regex> =
@@ -1413,7 +1598,7 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 21] = [
+const ORDER: [&str; 24] = [
     "shadow-param",
     "stack-params",
     "wide-args",
@@ -1430,6 +1615,9 @@ const ORDER: [&str; 21] = [
     "merge-all-locals",
     "arm-stores",
     "arm-stores-keep",
+    "hoist-then",
+    "hoist-else",
+    "pre-args",
     "drop-unused",
     "reverse-locals",
     "trim-args",
@@ -1457,6 +1645,9 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "merge-all-locals" => merge_locals(&text, true),
             "arm-stores" => arm_stores(&text, true),
             "arm-stores-keep" => arm_stores(&text, false),
+            "hoist-then" => hoist_all(&text, true),
+            "hoist-else" => hoist_all(&text, false),
+            "pre-args" => preload_all(&text),
             "trim-args" => trim_args(&text),
             "void-ret" => void_result(&text),
             "shadow-param" => shadow_param(&text),
@@ -1478,9 +1669,29 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Ok(site) => grow(&text, site, 16),
                 Err(_) => bail!("bad grow site {other:?}"),
             },
+            other if other.starts_with("pre2@") => match other[5..].parse() {
+                Ok(site) => preload(&text, site, true),
+                Err(_) => bail!("bad preload site {other:?}"),
+            },
+            other if other.starts_with("pre@") => match other[4..].parse() {
+                Ok(site) => preload(&text, site, false),
+                Err(_) => bail!("bad preload site {other:?}"),
+            },
+            other if other.starts_with("hoistelse@") => match other[10..].parse() {
+                Ok(site) => hoist(&text, site, false),
+                Err(_) => bail!("bad hoist site {other:?}"),
+            },
+            other if other.starts_with("hoist@") => match other[6..].parse() {
+                Ok(site) => hoist(&text, site, true),
+                Err(_) => bail!("bad hoist site {other:?}"),
+            },
             other if other.starts_with("arm@") => match other[4..].parse() {
                 Ok(site) => swap_arms(&text, site),
                 Err(_) => bail!("bad arm site {other:?}"),
+            },
+            other if other.starts_with("one@") => match other[4..].parse() {
+                Ok(site) => one_test(&text, site),
+                Err(_) => bail!("bad zero test site {other:?}"),
             },
             other if other.starts_with("nz@") => match other[3..].parse() {
                 Ok(site) => flip_zero_test(&text, site),
@@ -1669,6 +1880,32 @@ mod tests {
     }
 
     #[test]
+    fn hoist_moves_one_arm_assignment_above_the_if() {
+        let text = "uint32_t f(uint32_t a1, uint32_t *a2)\n{\n    uint32_t v3;\n\n    if (a2 != 0) {\n        *a2 = a1;\n        v3 = 0;\n    } else {\n        v3 = 0x80004003;\n    }\n    return v3;\n}\n";
+        let then = apply(text, &["hoist-then".to_string()]).unwrap();
+        assert!(then.contains("    v3 = 0;\n    if (a2 != 0) {\n        *a2 = a1;\n    } else {\n        v3 = 0x80004003;\n    }\n"), "{then}");
+        let other = apply(text, &["hoist-else".to_string()]).unwrap();
+        assert!(other.contains("    v3 = 0x80004003;\n    if (a2 != 0) {\n        *a2 = a1;\n        v3 = 0;\n    }\n    return"), "{other}");
+        let reads = text.replace("*a2 = a1;", "*a2 = v3;");
+        assert_eq!(apply(&reads, &["hoist-then".to_string()]).unwrap(), apply(&reads, &[]).unwrap());
+        assert!(sites(text).contains(&"hoist@0".to_string()));
+        assert!(sites(text).contains(&"hoistelse@0".to_string()));
+    }
+
+    #[test]
+    fn preload_moves_a_load_argument_into_a_temp() {
+        let text = "void f(struct s *a1, uint32_t a3)\n{\n    struct s *v1;\n    uint32_t v2, v3;\n\n    v1 = a1;\n    v2 = v1->f0x19e8_32;\n    v3 = fn_8258FBE8(v1->f0x19b4_32, (uint32_t)a3);\n    fn_82582238(v2, v3);\n}\n";
+        let here = apply(text, &["pre@0".to_string()]).unwrap();
+        assert!(here.contains("{\n    uint32_t v4;\n"), "{here}");
+        assert!(here.contains("    v2 = v1->f0x19e8_32;\n    v4 = v1->f0x19b4_32;\n    v3 = fn_8258FBE8(v4, (uint32_t)a3);\n"), "{here}");
+        let earlier = apply(text, &["pre2@0".to_string()]).unwrap();
+        assert!(earlier.contains("    v1 = a1;\n    v4 = v1->f0x19b4_32;\n    v2 = v1->f0x19e8_32;\n"), "{earlier}");
+        let blocked = text.replace("    v2 = v1->f0x19e8_32;\n", "");
+        assert_eq!(apply(&blocked, &["pre2@0".to_string()]).unwrap(), apply(&blocked, &[]).unwrap());
+        assert!(apply(text, &["pre-args".to_string()]).unwrap().contains("v3 = fn_8258FBE8(v4, (uint32_t)a3);"));
+    }
+
+    #[test]
     fn arms_swap_and_masks_cast() {
         let text = "int f(int a1)\n{\n    if (a1 + 1 == 4) {\n        g(1);\n    } else {\n        if (a1) {\n            g(3);\n        }\n        g(2);\n    }\n    return a1 & 0xffff;\n}\n";
         assert_eq!(arms(text).len(), 1);
@@ -1701,6 +1938,8 @@ mod tests {
         assert_eq!(zero_tests(text).len(), 2);
         assert!(flip_zero_test(text, 0).contains("v1->f0x7c_32 > 0 && a1 == 0"));
         assert!(flip_zero_test(text, 1).contains("v1->f0x7c_32 != 0 && a1 <= 0"));
+        assert!(one_test(text, 0).contains("v1->f0x7c_32 >= 1 && a1 == 0"));
+        assert!(one_test(text, 1).contains("v1->f0x7c_32 != 0 && a1 < 1)"));
     }
 
     #[test]

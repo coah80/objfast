@@ -79,6 +79,7 @@ struct Translator {
     thunks: HashMap<String, Vec<String>>,
     strings: HashMap<String, Vec<u64>>,
     literals: HashMap<u64, String>,
+    symbol_at: HashMap<String, u64>,
 }
 
 fn load_strings(file: &Path, out: &mut HashMap<String, Vec<u64>>) {
@@ -101,22 +102,35 @@ fn load_strings(file: &Path, out: &mut HashMap<String, Vec<u64>>) {
 }
 
 fn references(obj: &Path) -> HashSet<String> {
+    references_and_anchors(obj).0
+}
+
+fn references_and_anchors(obj: &Path) -> (HashSet<String>, HashSet<String>) {
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let mut out = HashSet::new();
-    let Ok(data) = std::fs::read(obj) else { return out };
-    let Ok(file) = object::File::parse(&*data) else { return out };
+    let mut anchors = HashSet::new();
+    let Ok(data) = std::fs::read(obj) else { return (out, anchors) };
+    let Ok(file) = object::File::parse(&*data) else { return (out, anchors) };
     for section in file.sections() {
-        for (_, reloc) in section.relocations() {
+        let bytes = section.data().unwrap_or(&[]);
+        for (offset, reloc) in section.relocations() {
             if let object::RelocationTarget::Symbol(i) = reloc.target()
                 && let Ok(sym) = file.symbol_by_index(i)
                 && let Ok(name) = sym.name()
             {
+                let at = (offset & !3) as usize;
+                if bytes.get(at).is_some_and(|b| b >> 2 == ADDI) {
+                    anchors.insert(name.to_string());
+                }
                 out.insert(name.to_string());
             }
         }
     }
-    out
+    (out, anchors)
 }
+
+const ADDI: u8 = 14;
+const ANCHOR_REACH: i64 = 0x1000;
 
 fn load_thunks(project: &Project, entries: &[manifest::Entry]) -> HashMap<String, Vec<String>> {
     let mut thunks: HashMap<String, Vec<String>> = HashMap::new();
@@ -246,7 +260,34 @@ impl Translator {
         (address < base + size.max(&1)).then_some((*base, name.as_str()))
     }
 
-    fn address_constant(&self, token: &str, own: &str) -> Option<(String, Reference)> {
+    fn anchored<'a>(
+        &'a self,
+        address: u64,
+        refs: &HashSet<String>,
+        anchors: &'a HashSet<String>,
+    ) -> Option<(i64, &'a str)> {
+        let (base, symbol) = self.containing(address)?;
+        let own = ((address - base) as i64, symbol);
+        if anchors.is_empty() || refs.contains(symbol) {
+            return Some(own);
+        }
+        let nearest = anchors
+            .iter()
+            .filter_map(|a| {
+                let distance = address as i64 - *self.symbol_at.get(a)? as i64;
+                (distance.abs() < ANCHOR_REACH).then_some((distance.abs(), distance, a.as_str()))
+            })
+            .min();
+        Some(nearest.map_or(own, |(_, distance, a)| (distance, a)))
+    }
+
+    fn address_constant(
+        &self,
+        token: &str,
+        own: &str,
+        refs: &HashSet<String>,
+        anchors: &HashSet<String>,
+    ) -> Option<(String, Reference)> {
         let hex = token.strip_prefix("0x")?.trim_end_matches(['u', 'U', 'l', 'L']);
         let address = u64::from_str_radix(hex, 16).ok()?;
         if !(IMAGE_START..IMAGE_END).contains(&address) {
@@ -259,9 +300,10 @@ impl Translator {
             }
             return Some((text, Reference::Function(name.clone())));
         }
-        let (base, symbol) = self.containing(address)?;
-        let text = match address - base {
+        let (offset, symbol) = self.anchored(address, refs, anchors)?;
+        let text = match offset {
             0 => format!("(uint32_t){symbol}"),
+            offset if offset < 0 => format!("(uint32_t)({symbol} - {:#x})", -offset),
             offset => format!("(uint32_t)({symbol} + {offset:#x})"),
         };
         Some((text, Reference::Data(symbol.to_string())))
@@ -310,7 +352,13 @@ impl Translator {
             .map_or(target, String::as_str)
     }
 
-    fn translate(&self, text: &str, own: &str, refs: &HashSet<String>) -> Translated {
+    fn translate(
+        &self,
+        text: &str,
+        own: &str,
+        refs: &HashSet<String>,
+        anchors: &HashSet<String>,
+    ) -> Translated {
         let lowered = lower::lower_equalities(body(text));
         let source = lowered.as_str();
         let mut out = String::with_capacity(source.len());
@@ -380,7 +428,7 @@ impl Translator {
                     out.push_str(&text);
                     continue;
                 }
-                match self.address_constant(token, own) {
+                match self.address_constant(token, own, refs, anchors) {
                     Some((text, Reference::Data(symbol))) => {
                         bases.insert(symbol);
                         out.push_str(&text);
@@ -418,21 +466,18 @@ impl Translator {
         let mut defines = String::new();
         for name in &used {
             let global = &self.globals[name];
-            match self.containing(global.address).filter(|_| !self.symbols.is_empty()) {
-                Some((base, symbol)) => {
+            match self.anchored(global.address, refs, anchors).filter(|_| !self.symbols.is_empty()) {
+                Some((offset, symbol)) => {
                     bases.insert(symbol.to_string());
-                    let offset = global.address - base;
+                    let at = match offset {
+                        offset if offset < 0 => format!("{symbol} - {:#x}", -offset),
+                        offset => format!("{symbol} + {offset:#x}"),
+                    };
                     let kind = &global.kind;
                     if global.array {
-                        let _ = writeln!(
-                            defines,
-                            "#define {name} (*({kind} (*)[1])({symbol} + {offset:#x}))"
-                        );
+                        let _ = writeln!(defines, "#define {name} (*({kind} (*)[1])({at}))");
                     } else {
-                        let _ = writeln!(
-                            defines,
-                            "#define {name} (*({kind} *)({symbol} + {offset:#x}))"
-                        );
+                        let _ = writeln!(defines, "#define {name} (*({kind} *)({at}))");
                     }
                 }
                 None => {
@@ -540,6 +585,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
     if let Some(file) = &project.seed_strings {
         load_strings(file, &mut strings);
     }
+    let symbol_at = symbols.iter().map(|(address, _, name)| (name.clone(), *address)).collect();
     let translator = Translator {
         names,
         by_address,
@@ -554,6 +600,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
             .flat_map(|(text, list)| list.iter().map(move |a| (*a, text.clone())))
             .collect(),
         strings,
+        symbol_at,
     };
     std::fs::create_dir_all(&project.seed_work)?;
     for (dir, _) in &project.variants {
@@ -751,8 +798,8 @@ fn seed_batch(
             rows.push((name.to_string(), "noseed", String::new()));
             continue;
         };
-        let refs = references(&project.targets.join(format!("{name}.obj")));
-        let translated = translator.translate(&std::fs::read_to_string(path)?, name, &refs);
+        let (refs, anchors) = references_and_anchors(&project.targets.join(format!("{name}.obj")));
+        let translated = translator.translate(&std::fs::read_to_string(path)?, name, &refs, &anchors);
         jobs.push(Job {
             name,
             translated,
