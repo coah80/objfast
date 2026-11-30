@@ -882,6 +882,7 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend((0..lift_sites(text).len()).map(|i| format!("lift@{i}")));
     out.extend((0..NARROWED_FIELD.find_iter(text).count()).map(|i| format!("wide64@{i}")));
     out.extend(sign_bit_moves(text));
+    out.extend(sub_compare_moves(text));
     out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
     out.extend((0..likely_calls(text).len()).map(|i| format!("cut@{i}")));
     out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
@@ -1322,6 +1323,33 @@ fn sign_bit(text: &str, site: usize) -> String {
     let Some(&(ls, le, rs, re)) = sign_tests(text).get(site) else { return text.to_string() };
     let op = if text[le..rs].trim() == ">=" { "==" } else { "!=" };
     format!("{}(({}) & 0x80000000) {op} 0{}", &text[..ls], &text[ls..le], &text[re..])
+}
+
+fn equality_tests(text: &str) -> Vec<(usize, usize, usize, usize)> {
+    compares(text)
+        .into_iter()
+        .filter(|&(ls, le, rs, re)| {
+            matches!(text[le..rs].trim(), "==" | "!=")
+                && &text[rs..re] != "0"
+                && &text[ls..le] != "0"
+        })
+        .collect()
+}
+
+pub fn sub_compare_moves(text: &str) -> Vec<String> {
+    (0..equality_tests(text).len()).flat_map(|i| [format!("sub@{i}"), format!("bus@{i}")]).collect()
+}
+
+fn grouped(operand: &str) -> String {
+    if operand.contains(char::is_whitespace) { format!("({operand})") } else { operand.to_string() }
+}
+
+fn sub_compare(text: &str, site: usize, reversed: bool) -> String {
+    let Some(&(ls, le, rs, re)) = equality_tests(text).get(site) else { return text.to_string() };
+    let op = text[le..rs].trim();
+    let (a, b) = (grouped(&text[ls..le]), grouped(&text[rs..re]));
+    let (a, b) = if reversed { (b, a) } else { (a, b) };
+    format!("{}({a} - {b}) {op} 0{}", &text[..ls], &text[re..])
 }
 
 fn zero_tests(text: &str) -> Vec<(usize, usize)> {
@@ -2299,6 +2327,14 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Ok(site) => preload(&text, site, false),
                 Err(_) => bail!("bad preload site {other:?}"),
             },
+            other if other.starts_with("sub@") => match other[4..].parse() {
+                Ok(i) => sub_compare(&text, i, false),
+                Err(_) => bail!("bad sub site {other:?}"),
+            },
+            other if other.starts_with("bus@") => match other[4..].parse() {
+                Ok(i) => sub_compare(&text, i, true),
+                Err(_) => bail!("bad bus site {other:?}"),
+            },
             other if other.starts_with("sbit@") => match other[5..].parse() {
                 Ok(i) => sign_bit(&text, i),
                 Err(_) => bail!("bad sbit site {other:?}"),
@@ -2657,6 +2693,20 @@ mod tests {
             apply(text, &["pre-args".to_string()])
                 .unwrap()
                 .contains("v3 = fn_8258FBE8(v4, (uint32_t)a3);")
+        );
+    }
+
+    #[test]
+    fn sub_compares_against_zero() {
+        let text = "void f(int a1, int a2)\n{\n    if (a1 != 4) {\n        g(1);\n    }\n    if (a1 + 1 == a2) {\n        g(2);\n    }\n    if (a2 == 0) {\n        g(3);\n    }\n}\n";
+        assert_eq!(sub_compare_moves(text), vec!["sub@0", "bus@0", "sub@1", "bus@1"]);
+        assert!(apply(text, &["sub@0".to_string()]).unwrap().contains("if ((a1 - 4) != 0) {"));
+        assert!(apply(text, &["bus@0".to_string()]).unwrap().contains("if ((4 - a1) != 0) {"));
+        assert!(
+            apply(text, &["sub@1".to_string()]).unwrap().contains("if (((a1 + 1) - a2) == 0) {")
+        );
+        assert!(
+            apply(text, &["bus@1".to_string()]).unwrap().contains("if ((a2 - (a1 + 1)) == 0) {")
         );
     }
 
