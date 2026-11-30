@@ -350,6 +350,72 @@ pub fn unalias(text: &str, site: usize) -> String {
     out
 }
 
+static TEMP_LOAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]+(v\d+) = ([^;=\n]+);\n").unwrap());
+static CALL_PAREN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w\(").unwrap());
+
+fn pure_load(expr: &str) -> bool {
+    (expr.contains("->") || expr.starts_with('*'))
+        && !expr.contains("fn_")
+        && !expr.contains("fn_t")
+        && !CALL_PAREN.is_match(expr)
+}
+
+fn arg_uses(text: &str, name: &str) -> Vec<(usize, usize, bool)> {
+    let word = Regex::new(&format!(r"\b{}\b", regex::escape(name))).unwrap();
+    word.find_iter(text)
+        .map(|m| {
+            let before = text[..m.start()].trim_end();
+            let after = text[m.end()..].trim_start();
+            let opened = before.ends_with('(') && {
+                let b = before[..before.len() - 1].trim_end();
+                b.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == ')')
+            };
+            let arg = (before.ends_with(',') || opened)
+                && (after.starts_with(',') || after.starts_with(')'));
+            (m.start(), m.end(), arg)
+        })
+        .collect()
+}
+
+fn reread_sites(text: &str) -> Vec<(String, String, String)> {
+    let body = body_start(text);
+    let rest = &text[body..];
+    TEMP_LOAD
+        .captures_iter(rest)
+        .filter(|c| pure_load(&c[2]) && assigned(rest, &c[1]) == 1)
+        .filter(|c| arg_uses(rest, &c[1]).iter().any(|u| u.2))
+        .map(|c| (c[0].to_string(), c[1].to_string(), c[2].to_string()))
+        .collect()
+}
+
+pub fn reread_moves(text: &str) -> Vec<String> {
+    (0..reread_sites(text).len()).map(|i| format!("vre@{i}")).collect()
+}
+
+pub fn reread(text: &str, site: usize) -> String {
+    let Some((line, var, expr)) = reread_sites(text).into_iter().nth(site) else {
+        return text.to_string();
+    };
+    let body = body_start(text);
+    let Some(at) = text[body..].find(&line).map(|i| body + i) else { return text.to_string() };
+    let after = &text[at + line.len()..];
+    let mut out = String::with_capacity(text.len() + 64);
+    out.push_str(&text[..at]);
+    let mut last = 0;
+    for (s, e, arg) in arg_uses(after, &var) {
+        out.push_str(&after[last..s]);
+        if arg {
+            out.push_str(&format!("(void *){expr}"));
+        } else {
+            out.push_str(&format!("({expr})"));
+        }
+        last = e;
+    }
+    out.push_str(&after[last..]);
+    out
+}
+
 pub fn recv_moves(text: &str) -> Vec<String> {
     (0..RECEIVER.find_iter(text).count()).map(|i| format!("recv@{i}")).collect()
 }
@@ -424,6 +490,14 @@ mod tests {
         assert!(unalias(mixed, 0).contains("v2 = ((struct s_x *)a1)->f0x4_32;"));
         let reassigned = "void f(uint32_t a1)\n{\n    uint32_t v1;\n\n    v1 = a1;\n    a1 = 3;\n    g(v1);\n}\n";
         assert!(unalias_moves(reassigned).is_empty());
+    }
+
+    #[test]
+    fn reread_drops_the_temp_and_passes_a_pointer() {
+        let text = "void f(uint32_t a1, uint32_t a2)\n{\n    uint32_t v2;\n\n    if (v1->f0x4_32 <= 1) {\n        v2 = v1->f0x44_32;\n        if (v2 != 0) {\n            ((fn_t)*(uint32_u *)(*(uint32_u *)v2 + 16))(v2, a2);\n        }\n    }\n}\n";
+        assert_eq!(reread_moves(text), vec!["vre@0"]);
+        let out = reread(text, 0);
+        assert!(out.contains("        if ((v1->f0x44_32) != 0) {\n            ((fn_t)*(uint32_u *)(*(uint32_u *)(v1->f0x44_32) + 16))((void *)v1->f0x44_32, a2);\n"), "{out}");
     }
 
     #[test]
