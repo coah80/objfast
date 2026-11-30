@@ -99,11 +99,11 @@ In this section, you will run the loop that a person or an agent repeats for eac
 | Command | What it does | Exit code |
 | --- | --- | --- |
 | `diff TARGET.obj BASE.obj SYMBOL [--base-symbol NAME] [--changed [N]] [--json]` | Diffs one symbol of two objects | 0 match, 1 differs |
-| `carve TARGET.obj OUT_DIR` | Writes one COFF object per function section, and `manifest.tsv` | 0 |
+| `carve TARGET.obj OUT_DIR [--names NAMES.tsv] [--data DATA.obj --symbols SYMBOLS.txt]` | Writes one COFF object per function section, and `manifest.tsv`; `--data` copies the jump tables each function references out of the data object | 0 |
 | `verify-carve TARGET.obj CARVED_DIR` | Checks every carved function against the full object | 0 all identical, 1 otherwise |
 | `check SRC.c [SYMBOL] [--flags "..."] [--changed [N]] [--json] [--keep]` | Compiles one source and diffs its functions | 0 all match, 1 differs, 2 compile error |
 | `report [--jobs N] [--json]` | Compiles and diffs every source, writes `progress` | 0 |
-| `seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...] [--from DIR]` | Compiles fast-decomp's C for every unmatched function, climbs with `seed_moves`, keeps matches | 0 |
+| `seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...] [--from DIR] [--only NAMES.txt]` | Compiles fast-decomp's C for every unmatched function (or only the listed ones), climbs with `seed_moves`, keeps matches | 0 |
 | `ctx SYMBOL` | Prints everything needed to work on one function | 0 |
 | `next [--claim NAME] [--count N] [--min-size N] [--max-size N]` | Lists the next unmatched functions, smallest first; claims them with `--claim` | 0, or 1 when none is left |
 | `giveup SYMBOL [NOTE...]` | Marks a function as given up, with a note | 0 |
@@ -208,7 +208,9 @@ Run the command from inside the project, or create `objfast.json` at its root.
 ## How it stays correct
 
 - The diff is `objdiff-core` as published, with no changes. objfast only calls it.
-- `verify-carve` proves that carving changes nothing: for every function, the rendered rows, the size and the score against the full object are identical. Jump tables that decomp-toolkit puts in their own `.text$dup` sections are copied into each carved object, along with their section names, since objdiff's score depends on both.
+- `verify-carve` proves that carving changes nothing: for every function, the rendered rows, the size and the score against the full object are identical once both sides are linked (below). Jump tables that decomp-toolkit puts in their own `.text$dup` sections are copied into each carved object, along with their section names, since objdiff's score depends on both. A symbol in a section that also holds functions (decomp-toolkit's whole `.text`) is written as an external instead of copying that section.
+- Before diffing, both objects are linked within the function: every relocation that points inside the function itself (a jump-table entry, a `lis`/`addi` of a case label) is resolved to its address, so a table the compiler wrote against `$LN` labels compares equal to the target's raw words. A target label is placed by the address at the end of its name (`lbl_80001234`).
+- A jump table in a data section (`lbzx` from a byte table) is compared byte for byte. With `carve --data`, the carved target holds the table's bytes; our `$Tn` table is renamed to the target's name only when the bytes are identical. Otherwise the diff prints `~ table ... differs at byte N` and is not a match, since objdiff on its own pairs two tables at the start of their sections and checks only the byte its load reads.
 - `seed` keeps a file only when `check` would print `MATCH` for it.
 
 ## Limits

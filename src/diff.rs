@@ -76,13 +76,18 @@ pub fn diff(
 ) -> Result<Outcome> {
     let config = config();
     let base_name = base_symbol.unwrap_or(symbol);
-    let linked = |path: &Path, name: &str, side: DiffSide| -> Result<Object> {
+    let linked = |path: &Path, name: &str| -> Result<Vec<u8>> {
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let data = crate::link::link_local(&data, name);
-        read::parse(&data, &config, side).with_context(|| format!("reading {}", path.display()))
+        Ok(crate::link::link_local(&data, name))
     };
-    let target_obj = linked(target, symbol, DiffSide::Target)?;
-    let mut base_obj = linked(base, base_name, DiffSide::Base)?;
+    let target_data = linked(target, symbol)?;
+    let base_data = linked(base, base_name)?;
+    let paired = crate::link::pair_tables(&target_data, symbol, &base_data, base_name);
+    let base_data = paired.data;
+    let target_obj = read::parse(&target_data, &config, DiffSide::Target)
+        .with_context(|| format!("reading {}", target.display()))?;
+    let mut base_obj = read::parse(&base_data, &config, DiffSide::Base)
+        .with_context(|| format!("reading {}", base.display()))?;
     let target_index =
         target_obj.symbol_by_name(symbol).ok_or_else(|| anyhow!("{symbol} not in target"))?;
     let base_index = base_obj
@@ -100,14 +105,17 @@ pub fn diff(
     if ldiff.target_symbol.is_none() {
         bail!("{symbol} was not paired with a base symbol");
     }
-    let percent = ldiff.match_percent.unwrap_or(0.0);
+    let mut percent = ldiff.match_percent.unwrap_or(0.0);
+    if !paired.differ.is_empty() {
+        percent = percent.min(99.99);
+    }
     let rows = ldiff.instruction_rows.len().min(rdiff.instruction_rows.len());
     let changed: Vec<usize> = (0..rows)
         .filter(|&i| ldiff.instruction_rows[i].kind != InstructionDiffKind::None)
         .collect();
     let target_size = target_obj.symbols[target_index].size;
     let base_size = base_obj.symbols[base_index].size;
-    let exact = changed.is_empty() && target_size == base_size;
+    let exact = changed.is_empty() && target_size == base_size && paired.differ.is_empty();
     let mut text = String::new();
     if options.json {
         let lines: Vec<serde_json::Value> = changed
@@ -129,6 +137,7 @@ pub fn diff(
             "target_size": target_size,
             "base_size": base_size,
             "diffs": lines,
+            "tables": paired.differ,
         });
         let _ = writeln!(text, "{out}");
         return Ok(Outcome { exact, percent, text });
@@ -139,6 +148,9 @@ pub fn diff(
         if exact { "MATCH" } else { "DIFF" },
         changed.len(),
     );
+    for table in &paired.differ {
+        let _ = writeln!(text, "~ table {table}");
+    }
     let show = |i: usize| match options.context {
         None => true,
         Some(n) => changed.iter().any(|&c| c.abs_diff(i) <= n),
@@ -182,7 +194,10 @@ fn verify_one(
     let Some(bi) = big.symbol_by_name(name) else {
         return Ok(Some("missing in full object".into()));
     };
-    let small = load(&dir.join(format!("{name}.obj")), DiffSide::Base)?;
+    let path = dir.join(format!("{name}.obj"));
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let small = read::parse(&crate::link::link_local(&bytes, name), config, DiffSide::Base)
+        .with_context(|| format!("reading {}", path.display()))?;
     let si = small.symbol_by_name(name).ok_or_else(|| anyhow!("missing in carved"))?;
     let size = big.symbols[bi].size;
     if size != small.symbols[si].size {
@@ -211,7 +226,7 @@ pub fn verify_carve(
 ) -> Result<(usize, Vec<String>)> {
     let entries = crate::manifest::read(dir)?;
     let config = config();
-    let data = crate::carve::read_target(big, names)?;
+    let data = crate::link::link_all(&crate::carve::read_target(big, names)?);
     let big_obj = read::parse(&data, &config, DiffSide::Target)
         .with_context(|| format!("reading {}", big.display()))?;
     let shared = Shared(&big_obj);

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -158,11 +158,65 @@ impl Writer {
     }
 }
 
+pub struct Table {
+    section: Vec<u8>,
+    characteristics: u32,
+    bytes: Vec<u8>,
+}
+
+pub type Tables = HashMap<Vec<u8>, Table>;
+
+pub fn load_tables(objects: &[&Path], symbols: &Path) -> Result<Tables> {
+    let text = std::fs::read_to_string(symbols)
+        .with_context(|| format!("reading {}", symbols.display()))?;
+    let mut sizes = HashMap::new();
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once(" = ") else { continue };
+        if !name.starts_with("jumptable_") {
+            continue;
+        }
+        let Some(size) = rest.split_whitespace().find_map(|w| w.strip_prefix("size:0x")) else {
+            continue;
+        };
+        sizes.insert(name.as_bytes().to_vec(), usize::from_str_radix(size, 16)?);
+    }
+    let mut tables = HashMap::new();
+    for path in objects {
+        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let coff = parse(&data)?;
+        for s in coff.symbols.iter().flatten() {
+            let Some(&size) = sizes.get(&s.name) else { continue };
+            let Some(section) =
+                usize::try_from(s.section - 1).ok().and_then(|i| coff.sections.get(i))
+            else {
+                continue;
+            };
+            let (raw, len) = section.data;
+            let start = s.value as usize;
+            if raw == 0 || start + size > len {
+                continue;
+            }
+            let group = section.name.split(|&b| b == b'$').next().unwrap_or(&section.name);
+            tables.insert(
+                s.name.clone(),
+                Table {
+                    section: group.to_vec(),
+                    characteristics: section.characteristics,
+                    bytes: data[raw + start..raw + start + size].to_vec(),
+                },
+            );
+        }
+    }
+    Ok(tables)
+}
+
 fn carve_section(
     coff: &Coff<'_>,
     index: usize,
     function: &RawSymbol,
     by_section: &HashMap<i32, Vec<usize>>,
+    hosts: &HashSet<i32>,
+    tables: &Tables,
 ) -> Vec<u8> {
     let section = &coff.sections[index];
     let number = (index + 1) as i32;
@@ -177,9 +231,11 @@ fn carve_section(
         }
         if let Some(Some(s)) = coff.symbols.get(sym)
             && s.section > 0
+            && s.section != number
             && !included.contains(&s.section)
             && s.kind & 0x30 != 0x20
             && s.class != CLASS_STATIC
+            && !hosts.contains(&s.section)
         {
             included.push(s.section);
         }
@@ -219,6 +275,7 @@ fn carve_section(
         .unwrap_or_else(|| {
             w.symbol(&function.name, function.value, 1, function.kind, function.class, &[])
         });
+    let mut extras: Vec<&Table> = Vec::new();
     let mut relocs = Vec::with_capacity(section.relocs.1 * 10);
     for k in 0..section.relocs.1 {
         let o = section.relocs.0 + 10 * k;
@@ -232,6 +289,11 @@ fn carve_section(
         } else {
             let t = match coff.symbols.get(sym).and_then(|s| s.as_ref()) {
                 Some(s) if s.name == function.name => own,
+                Some(s) if s.section <= 0 && tables.contains_key(&s.name) => {
+                    extras.push(&tables[&s.name]);
+                    let slot = (included.len() + extras.len()) as i32;
+                    w.symbol(&s.name, 0, slot, 0, CLASS_STATIC, &[])
+                }
                 Some(s) => w.symbol(&s.name, 0, 0, s.kind, CLASS_EXTERNAL, &[]),
                 None => w.symbol(format!("sym_{sym}").as_bytes(), 0, 0, 0, CLASS_EXTERNAL, &[]),
             };
@@ -242,7 +304,7 @@ fn carve_section(
         relocs.extend_from_slice(&target.to_le_bytes());
         relocs.extend_from_slice(&kind.to_le_bytes());
     }
-    let headers = 20 + 40 * included.len();
+    let headers = 20 + 40 * (included.len() + extras.len());
     let mut body = Vec::new();
     let mut table = Vec::new();
     let place = |bytes: &[u8], body: &mut Vec<u8>| {
@@ -270,10 +332,23 @@ fn carve_section(
         table.extend_from_slice(&0u16.to_le_bytes());
         table.extend_from_slice(&original.characteristics.to_le_bytes());
     }
+    for extra in &extras {
+        let data_at = place(&extra.bytes, &mut body);
+        table.extend_from_slice(&w.section_name(&extra.section));
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&(extra.bytes.len() as u32).to_le_bytes());
+        table.extend_from_slice(&(data_at as u32).to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&0u16.to_le_bytes());
+        table.extend_from_slice(&0u16.to_le_bytes());
+        table.extend_from_slice(&extra.characteristics.to_le_bytes());
+    }
     let symbols_at = headers + body.len();
     let mut out = Vec::with_capacity(symbols_at + w.symbols.len() + w.strings.len() + 4);
     out.extend_from_slice(&coff.machine.to_le_bytes());
-    out.extend_from_slice(&(included.len() as u16).to_le_bytes());
+    out.extend_from_slice(&((included.len() + extras.len()) as u16).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&(symbols_at as u32).to_le_bytes());
     out.extend_from_slice(&w.count.to_le_bytes());
@@ -313,7 +388,7 @@ pub fn read_target(input: &Path, names: Option<&Names>) -> Result<Vec<u8>> {
     }
 }
 
-fn rename(data: &[u8], names: &Names) -> Result<Vec<u8>> {
+pub fn rename(data: &[u8], names: &Names) -> Result<Vec<u8>> {
     if data.len() < 20 {
         bail!("too short for COFF");
     }
@@ -351,7 +426,12 @@ fn rename(data: &[u8], names: &Names) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn carve(input: &Path, out_dir: &Path, names: Option<&Names>) -> Result<usize> {
+pub fn carve(
+    input: &Path,
+    out_dir: &Path,
+    names: Option<&Names>,
+    tables: &Tables,
+) -> Result<usize> {
     let data = read_target(input, names)?;
     let coff = parse(&data)?;
     std::fs::create_dir_all(out_dir)?;
@@ -363,6 +443,13 @@ pub fn carve(input: &Path, out_dir: &Path, names: Option<&Names>) -> Result<usiz
             defined.entry(s.section).or_default().push(i);
         }
     }
+    let hosts: HashSet<i32> = coff
+        .symbols
+        .iter()
+        .flatten()
+        .filter(|s| s.section > 0 && s.kind & 0x30 == 0x20)
+        .map(|s| s.section)
+        .collect();
     let mut by_section: HashMap<i32, &RawSymbol> = HashMap::new();
     for s in coff.symbols.iter().flatten() {
         let function = s.kind & 0x30 == 0x20 || s.class == CLASS_EXTERNAL;
@@ -381,7 +468,7 @@ pub fn carve(input: &Path, out_dir: &Path, names: Option<&Names>) -> Result<usiz
         if name.starts_with("__comdat_gap") {
             continue;
         }
-        let bytes = carve_section(&coff, index, function, &defined);
+        let bytes = carve_section(&coff, index, function, &defined, &hosts, tables);
         let file = out_dir.join(format!("{name}.obj"));
         std::fs::write(&file, bytes)?;
         let kind = if function.kind & 0x30 == 0x20 { "function" } else { "label" };

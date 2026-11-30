@@ -21,7 +21,7 @@ struct Section {
 struct Symbol {
     name: String,
     value: u32,
-    section: i16,
+    section: i32,
 }
 
 fn u16_at(d: &[u8], at: usize) -> Option<u16> {
@@ -69,7 +69,10 @@ fn symbols(d: &[u8], h: &Header) -> Option<Vec<Option<Symbol>>> {
             String::from_utf8_lossy(&raw[..end]).into_owned()
         };
         let value = u32_at(d, at + 8)?;
-        let section = u16_at(d, at + 12)? as i16;
+        let section = match u16_at(d, at + 12)? {
+            n @ 0xfffe.. => n as i16 as i32,
+            n => n as i32,
+        };
         let aux = *d.get(at + 17)? as usize;
         out.push(Some(Symbol { name, value, section }));
         out.extend((0..aux).map(|_| None));
@@ -93,17 +96,36 @@ fn put(d: &mut [u8], at: usize, value: u32) {
 
 pub fn link_local(data: &[u8], symbol: &str) -> Vec<u8> {
     let mut out = data.to_vec();
-    let _ = resolve(&mut out, symbol);
+    let _ = (|| {
+        let h = header(&out)?;
+        let syms = symbols(&out, &h)?;
+        let function = syms.iter().flatten().find(|s| s.name == symbol)?;
+        resolve(&mut out, &h, &syms, function)
+    })();
     out
 }
 
-fn resolve(d: &mut [u8], symbol: &str) -> Option<()> {
-    let h = header(d)?;
-    let syms = symbols(d, &h)?;
-    let function = syms.iter().flatten().find(|s| s.name == symbol)?;
-    let base = address_in_name(symbol)?;
+pub fn link_all(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let Some(h) = header(&out) else { return out };
+    let Some(syms) = symbols(&out, &h) else { return out };
+    let mut done = std::collections::HashSet::new();
+    for function in syms.iter().flatten() {
+        if function.value == 0
+            && function.section >= 1
+            && address_in_name(&function.name).is_some()
+            && done.insert(function.section)
+        {
+            let _ = resolve(&mut out, &h, &syms, function);
+        }
+    }
+    out
+}
+
+fn resolve(d: &mut [u8], h: &Header, syms: &[Option<Symbol>], function: &Symbol) -> Option<()> {
+    let base = address_in_name(&function.name)?;
     let number = usize::try_from(function.section).ok().filter(|&n| n >= 1 && n <= h.sections)?;
-    let s = section(d, &h, number)?;
+    let s = section(d, h, number)?;
     let start = function.value;
     let end = base.wrapping_add(s.size as u32 - start);
     let address = |index: u32| -> Option<u32> {
@@ -172,6 +194,117 @@ fn resolve(d: &mut [u8], symbol: &str) -> Option<()> {
         d[s.header + 24..s.header + 28].copy_from_slice(&0u32.to_le_bytes());
     }
     Some(())
+}
+
+struct Linked {
+    syms: Vec<Option<Symbol>>,
+    number: usize,
+    relocs: Vec<(usize, u16, usize)>,
+    sections: Vec<Section>,
+}
+
+fn linked(d: &[u8], symbol: &str) -> Option<Linked> {
+    let h = header(d)?;
+    let syms = symbols(d, &h)?;
+    let function = syms.iter().flatten().find(|s| s.name == symbol)?;
+    let number = usize::try_from(function.section).ok().filter(|&n| n >= 1 && n <= h.sections)?;
+    let sections = (1..=h.sections).map(|n| section(d, &h, n)).collect::<Option<Vec<_>>>()?;
+    let s = &sections[number - 1];
+    let mut relocs = Vec::with_capacity(s.count);
+    for k in 0..s.count {
+        let at = s.relocs + k * 10;
+        let kind = u16_at(d, at + 8)?;
+        if kind != PAIR {
+            relocs.push((u32_at(d, at)? as usize, kind, u32_at(d, at + 4)? as usize));
+        }
+    }
+    Some(Linked { syms, number, relocs, sections })
+}
+
+fn object_bytes<'a>(d: &'a [u8], l: &Linked, index: usize) -> Option<&'a [u8]> {
+    let sym = l.syms.get(index)?.as_ref()?;
+    let number = usize::try_from(sym.section).ok().filter(|&n| n >= 1 && n != l.number)?;
+    let s = l.sections.get(number - 1)?;
+    let end = l
+        .syms
+        .iter()
+        .flatten()
+        .filter(|o| o.section == sym.section && o.value > sym.value)
+        .map(|o| o.value as usize)
+        .min()
+        .unwrap_or(s.size)
+        .min(s.size);
+    d.get(s.raw + sym.value as usize..s.raw + end)
+}
+
+fn compiler_table(name: &str) -> bool {
+    name.strip_prefix("$T").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub struct Paired {
+    pub data: Vec<u8>,
+    pub differ: Vec<String>,
+}
+
+pub fn pair_tables(target: &[u8], symbol: &str, base: &[u8], base_symbol: &str) -> Paired {
+    let (names, differ) = table_names(target, symbol, base, base_symbol).unwrap_or_default();
+    let data = if names.is_empty() {
+        base.to_vec()
+    } else {
+        crate::carve::rename(base, &names).unwrap_or_else(|_| base.to_vec())
+    };
+    Paired { data, differ }
+}
+
+fn table_names(
+    target: &[u8],
+    symbol: &str,
+    base: &[u8],
+    base_symbol: &str,
+) -> Option<(crate::carve::Names, Vec<String>)> {
+    let t = linked(target, symbol)?;
+    let b = linked(base, base_symbol)?;
+    let mut names = crate::carve::Names::new();
+    let mut differ = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &(offset, kind, other) in &t.relocs {
+        let Some(theirs) = t.syms.get(other).and_then(|s| s.as_ref()) else { continue };
+        let Some(expected) = object_bytes(target, &t, other) else { continue };
+        let Some(&(_, _, index)) = b.relocs.iter().find(|r| r.0 == offset && r.1 == kind) else {
+            continue;
+        };
+        if !seen.insert((index, other)) {
+            continue;
+        }
+        let Some(ours) = b.syms.get(index).and_then(|s| s.as_ref()) else { continue };
+        if !compiler_table(&ours.name) {
+            differ.push(format!("{} referenced where the target has {}", ours.name, theirs.name));
+            continue;
+        }
+        match object_bytes(base, &b, index) {
+            Some(x) if x == expected => {
+                names.insert(ours.name.as_bytes().to_vec(), theirs.name.as_bytes().to_vec());
+            }
+            Some(x) => {
+                let at = x
+                    .iter()
+                    .zip(expected)
+                    .position(|(p, q)| p != q)
+                    .unwrap_or(x.len().min(expected.len()));
+                differ.push(format!(
+                    "{} ({:#x} bytes) differs from {} ({:#x} bytes) at byte {at:#x}",
+                    ours.name,
+                    x.len(),
+                    theirs.name,
+                    expected.len()
+                ));
+            }
+            None => {
+                differ.push(format!("{} has no data to compare with {}", ours.name, theirs.name))
+            }
+        }
+    }
+    Some((names, differ))
 }
 
 #[cfg(test)]

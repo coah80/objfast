@@ -12,10 +12,10 @@ mod seed;
 
 const USAGE: &str = "usage:
   objfast diff TARGET.obj BASE.obj SYMBOL [--base-symbol NAME] [--changed [N]] [--json]
-  objfast carve TARGET.obj OUT_DIR [--names NAMES.tsv]
+  objfast carve TARGET.obj OUT_DIR [--names NAMES.tsv] [--data DATA.obj --symbols SYMBOLS.txt]
   objfast check SRC.c [SYMBOL] [--changed [N]] [--json] [--keep] [--flags \"/O2 ...\"]
   objfast report [--jobs N] [--json]
-  objfast seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...] [--from DIR]
+  objfast seed [--jobs N] [--limit N] [--seeds DIR] [--resume RESULTS.tsv] [--moves a,b,...] [--from DIR] [--only NAMES.txt]
   objfast ctx FN
   objfast next [--claim AGENT] [--count N] [--min-size N] [--max-size N]
   objfast giveup FN [NOTE...]
@@ -29,23 +29,39 @@ pub fn emit(text: &str) {
 
 pub type Extra = Vec<(String, Option<String>)>;
 
-fn paths_and_names(
-    args: &[String],
-) -> anyhow::Result<Option<([&String; 2], Option<carve::Names>)>> {
+struct CarveArgs<'a> {
+    paths: [&'a String; 2],
+    names: Option<carve::Names>,
+    tables: carve::Tables,
+}
+
+fn carve_args(args: &[String]) -> anyhow::Result<Option<CarveArgs<'_>>> {
     let mut paths = Vec::new();
     let mut names = None;
+    let mut data: Vec<&std::path::Path> = Vec::new();
+    let mut symbols = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--names" {
-            let Some(file) = args.get(i + 1) else { return Ok(None) };
-            names = Some(carve::load_names(file.as_ref())?);
-            i += 2;
-        } else {
-            paths.push(&args[i]);
-            i += 1;
+        let value = args.get(i + 1);
+        match (args[i].as_str(), value) {
+            ("--names", Some(file)) => names = Some(carve::load_names(file.as_ref())?),
+            ("--data", Some(file)) => data.push(file.as_ref()),
+            ("--symbols", Some(file)) => symbols = Some(file),
+            ("--names" | "--data" | "--symbols", None) => return Ok(None),
+            _ => {
+                paths.push(&args[i]);
+                i += 1;
+                continue;
+            }
         }
+        i += 2;
     }
-    Ok(<[&String; 2]>::try_from(paths).ok().map(|p| (p, names)))
+    let tables = match (data.is_empty(), symbols) {
+        (true, _) => carve::Tables::new(),
+        (false, Some(symbols)) => carve::load_tables(&data, symbols.as_ref())?,
+        (false, None) => anyhow::bail!("--data needs --symbols for the table sizes"),
+    };
+    Ok(<[&String; 2]>::try_from(paths).ok().map(|paths| CarveArgs { paths, names, tables }))
 }
 
 pub fn options(rest: &[String]) -> (Vec<String>, diff::Options, Extra) {
@@ -98,17 +114,18 @@ fn run(args: &[String]) -> anyhow::Result<i32> {
             Ok(if outcome.exact { 0 } else { 1 })
         }
         "carve" => {
-            let Some(([input, out], names)) = paths_and_names(&args[1..])? else {
+            let Some(CarveArgs { paths: [input, out], names, tables }) = carve_args(&args[1..])?
+            else {
                 eprintln!("{USAGE}");
                 return Ok(2);
             };
-            let n = carve::carve(input.as_ref(), out.as_ref(), names.as_ref())?;
+            let n = carve::carve(input.as_ref(), out.as_ref(), names.as_ref(), &tables)?;
             emit(&format!("carved {n} functions into {out}\n"));
             Ok(0)
         }
         "check" | "report" | "ctx" | "next" | "giveup" | "seed" => project::main(args),
         "verify-carve" => {
-            let Some(([big, dir], names)) = paths_and_names(&args[1..])? else {
+            let Some(CarveArgs { paths: [big, dir], names, .. }) = carve_args(&args[1..])? else {
                 eprintln!("{USAGE}");
                 return Ok(2);
             };

@@ -536,6 +536,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
     let mut seeds_dir = project.seeds.clone();
     let mut resume_from = None;
     let mut from = HashMap::new();
+    let mut only: Option<std::collections::HashSet<String>> = None;
     let mut moves = project.seed_moves.clone();
     let mut i = 0;
     while i < args.len() {
@@ -546,6 +547,11 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
             "--seeds" => seeds_dir = Some(PathBuf::from(value)),
             "--resume" => resume_from = Some(PathBuf::from(value)),
             "--from" => ready_sources(Path::new(value), &mut from)?,
+            "--only" => {
+                let text =
+                    std::fs::read_to_string(value).with_context(|| format!("reading {value}"))?;
+                only = Some(text.split_whitespace().map(String::from).collect());
+            }
             "--moves" => {
                 moves = value.split(',').filter(|m| !m.is_empty()).map(String::from).collect()
             }
@@ -613,6 +619,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         .iter()
         .filter(|e| project.matched_source(&e.name).is_none())
         .filter(|e| from.is_empty() || from.contains_key(&e.name))
+        .filter(|e| only.as_ref().is_none_or(|names| names.contains(&e.name)))
         .take(limit)
         .collect();
     let resume = match &resume_from {
