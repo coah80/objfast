@@ -73,7 +73,7 @@ In this section, you will try fast-decomp's output for every function and keep t
    - Matches are written to `src/fn/` (or the `dirs` directory whose flags matched). The closest attempt stays in `build/objfast/seed/`, with the compiler errors in `<symbol>.err` and every outcome in `results.tsv`: symbol, outcome, percent, flags and text variant.
    - With `seed_moves` set, it then climbs: each round tries every move on each function's best attempt and keeps the moves that raise its score. See [Seed moves](#seed-moves).
 1. Run `objfast seed --resume build/objfast/results-1.tsv` after copying `results.tsv` there, when you change a move or the header.
-   - Each function starts from the variant, flags and moves that scored best last time, so a run takes minutes instead of a full search.
+   - Each function starts from the moves that scored best last time, tried with every flag set next to the plain `seed_variants`, so a run takes minutes instead of a full search and a new export still gets every flag set.
    - Add `--moves order,sites` to try only those moves in the first round. Later rounds use all of `seed_moves`.
 1. Run `objfast seed --seeds <other export>` to seed the functions still unmatched from a second fast-decomp export, for example one made with `--source-order --set-args`.
    - Matched functions are skipped, so runs over several exports add up.
@@ -162,6 +162,8 @@ A move is one rewrite of a function's text. `seed` adds one move at a time to th
 | `merge-all-locals` | Every stack local becomes one struct |
 | `arm-stores`, `arm-stores-keep` | When both arms of an `if`/`else` only set temporaries that are stored right after it, the stores move into each arm (sorted by address, or in their old order), the shape the compiler sinks back out of member-wise copies |
 | `hoist-then`, `hoist-else` | When both arms of an `if`/`else` end by setting the same variable to a constant or a plain name, that arm's assignment moves above the `if` (`hr = 0; if (p) ... else hr = E;`), which changes what the compiler keeps in a saved register |
+| `entry-params` | A local fast-decomp declares as an argument register's value at entry (`uint32_t r4; // = r4 at entry`) becomes that parameter (`a2`), with placeholders for the ones before it: the function forwards an argument its own code never reads |
+| `trim-params` | Indirect calls marked `/* likely */` lose trailing arguments that are only a leftover in their own register (`a2` as the second argument, `r5`), since the compiler treats every call as clobbering those registers |
 | `pre-args` | Every call argument that is a 32-bit field or pointer load goes into its own temporary, set on the line before the call, which changes the order the compiler loads them in |
 | `drop-unused` | Unused local arrays are removed |
 | `reverse-locals` | Local arrays are declared in reverse order, which changes their stack offsets |

@@ -812,20 +812,12 @@ fn seed_batch(
     let batch = Batch { project, worker, work: project.seed_work.join(format!(".batch-{worker}")) };
     let mut first: BTreeMap<usize, Vec<Attempt>> = BTreeMap::new();
     for (job, j) in jobs.iter().enumerate() {
-        match plan.resume.get(j.name) {
-            Some((flags, transforms)) => first
-                .entry(*flags)
-                .or_default()
-                .push(Attempt { job, transforms: transforms.clone() }),
-            None => {
-                for transforms in &project.seed_variants {
-                    for flags in 0..project.variants.len() {
-                        first
-                            .entry(flags)
-                            .or_default()
-                            .push(Attempt { job, transforms: transforms.clone() });
-                    }
-                }
+        let resumed = plan.resume.get(j.name).map(|(_, transforms)| transforms);
+        for flags in 0..project.variants.len() {
+            let starts = project.seed_variants.iter().chain(resumed);
+            let mut seen = HashSet::new();
+            for transforms in starts.filter(|t| seen.insert(*t)) {
+                first.entry(flags).or_default().push(Attempt { job, transforms: transforms.clone() });
             }
         }
     }

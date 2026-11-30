@@ -388,6 +388,59 @@ fn stack_params(text: &str) -> String {
     out
 }
 
+static ENTRY_REG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*(u?int(?:32|64)_t) (r(\d+)); // = r\d+ at entry\n").unwrap()
+});
+
+fn entry_params(text: &str) -> String {
+    let body = body_start(text);
+    let head = text[..body].trim_end_matches(['{', '\n']);
+    let line = head.rfind('\n').map_or(0, |i| i + 1);
+    let (Some(open), true) = (head[line..].find('('), head.ends_with(')')) else {
+        return text.to_string();
+    };
+    let inner = &head[line + open + 1..head.len() - 1];
+    let mut params: Vec<String> = match inner.trim() {
+        "" | "void" => Vec::new(),
+        list if list.contains('(') => return text.to_string(),
+        list => list.split(", ").map(String::from).collect(),
+    };
+    for (i, p) in params.iter().enumerate() {
+        if !p.ends_with(&format!(" a{}", i + 1)) && !p.ends_with(&format!("*a{}", i + 1)) {
+            return text.to_string();
+        }
+    }
+    let mut renames = Vec::new();
+    for c in ENTRY_REG.captures_iter(&text[body..]) {
+        let Ok(reg) = c[3].parse::<usize>() else { continue };
+        if (3..=10).contains(&reg) {
+            renames.push((c[1].to_string(), c[2].to_string(), reg - 2));
+        }
+    }
+    let Some(last) = renames.iter().map(|r| r.2).max() else { return text.to_string() };
+    for position in params.len() + 1..=last {
+        match renames.iter().find(|r| r.2 == position) {
+            Some((kind, _, _)) => params.push(format!("{kind} a{position}")),
+            None => params.push(format!("uint32_t a{position}")),
+        }
+    }
+    let mut out =
+        format!("{}{}){}", &text[..line + open + 1], params.join(", "), &text[head.len()..body]);
+    let rest = ENTRY_REG
+        .replace_all(&text[body..], |c: &Captures| {
+            if c[3].parse::<usize>().is_ok_and(|r| (3..=10).contains(&r)) { String::new() } else { c[0].to_string() }
+        })
+        .into_owned();
+    out.push_str(&rest);
+    for (_, name, position) in &renames {
+        out = Regex::new(&format!(r"\b{name}\b"))
+            .unwrap()
+            .replace_all(&out, format!("a{position}"))
+            .into_owned();
+    }
+    out
+}
+
 fn shadow_param(text: &str) -> String {
     let names: Vec<String> = SHADOW.captures_iter(text).map(|c| c[1].to_string()).collect();
     let mut text = text.to_string();
@@ -495,7 +548,7 @@ pub fn order_sites(text: &str) -> Vec<String> {
     let mut flush = |run: &mut Vec<usize>| {
         for &a in run.iter() {
             for &b in run.iter() {
-                if a != b && a.abs_diff(b) <= MOVE_DISTANCE {
+                if a != b && a.abs_diff(b) <= MOVE_DISTANCE && independent(&lines, a, b) {
                     out.push(format!("move@{a}:{b}"));
                 }
             }
@@ -515,9 +568,18 @@ pub fn order_sites(text: &str) -> Vec<String> {
     out
 }
 
+fn independent(lines: &[&str], from: usize, to: usize) -> bool {
+    let set = |line: &str| ASSIGNED.captures(line).map(|c| c[1].to_string());
+    let moved = lines[from];
+    let crossed = if to < from { to..from } else { from + 1..to + 1 };
+    lines[crossed].iter().all(|line| {
+        !set(moved).is_some_and(|name| mentions(line, &name)) && !set(line).is_some_and(|name| mentions(moved, &name))
+    })
+}
+
 fn move_line(text: &str, from: usize, to: usize) -> String {
     let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if from >= lines.len() || to >= lines.len() {
+    if from >= lines.len() || to >= lines.len() || !independent(&lines, from, to) {
         return text.to_string();
     }
     let line = lines.remove(from);
@@ -1568,6 +1630,52 @@ fn trim_args(text: &str) -> String {
     format!("{}{}", &text[..body], trimmed)
 }
 
+static LEFTOVER_ARG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\(uint32_t\))?(?:a(\d+)|r(?:[3-9]|10)|__noarg|__clobbered_\w+)$").unwrap());
+
+fn trim_params(text: &str) -> String {
+    let body = body_start(text);
+    let bytes = text.as_bytes();
+    let mut cuts = Vec::new();
+    for (at, _) in text[body..].match_indices(") /* likely */") {
+        let close = body + at;
+        let Some(open) = matching_back(bytes, close) else { continue };
+        if open == 0 || bytes[open - 1] != b')' {
+            continue;
+        }
+        let mut args = Vec::new();
+        let (mut depth, mut start) = (0usize, open + 1);
+        for i in open + 1..=close {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' if depth > 0 => depth -= 1,
+                b',' | b')' if depth == 0 => {
+                    args.push((start, i));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        let mut keep = args.len();
+        while keep > 1 {
+            let (s, e) = args[keep - 1];
+            let Some(c) = LEFTOVER_ARG.captures(text[s..e].trim()) else { break };
+            if c.get(1).is_some_and(|k| k.as_str().parse::<usize>().ok() != Some(keep)) {
+                break;
+            }
+            keep -= 1;
+        }
+        if keep < args.len() {
+            cuts.push((args[keep - 1].1, close));
+        }
+    }
+    let mut out = text.to_string();
+    for (s, e) in cuts.into_iter().rev() {
+        out.replace_range(s..e, "");
+    }
+    out
+}
+
 static VALUE_RETURN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)\breturn ([^;]+);").unwrap());
 static PURE_VALUE: LazyLock<Regex> =
@@ -1598,8 +1706,9 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 24] = [
+const ORDER: [&str; 26] = [
     "shadow-param",
+    "entry-params",
     "stack-params",
     "wide-args",
     "narrow",
@@ -1621,6 +1730,7 @@ const ORDER: [&str; 24] = [
     "drop-unused",
     "reverse-locals",
     "trim-args",
+    "trim-params",
     "void-ret",
     "prototypes",
 ];
@@ -1649,9 +1759,11 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "hoist-else" => hoist_all(&text, false),
             "pre-args" => preload_all(&text),
             "trim-args" => trim_args(&text),
+            "trim-params" => trim_params(&text),
             "void-ret" => void_result(&text),
             "shadow-param" => shadow_param(&text),
             "stack-params" => stack_params(&text),
+            "entry-params" => entry_params(&text),
             "wide-args" => wide_args(&text),
             other if other.starts_with("scmp@") => match other[5..].parse() {
                 Ok(site) => cast_compare(&text, site, "int32_t"),
@@ -1837,6 +1949,24 @@ mod tests {
         );
         let known = "uint32_t f(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9)\n{\n    uint32_t stack_arg_1; // in the caller's frame: entry sp + 84\n\n    return stack_arg_1;\n}\n";
         assert!(stack_params(known).ends_with("uint32_t a9)\n{\n\n    return a9;\n}\n"));
+    }
+
+    #[test]
+    fn entry_registers_become_parameters() {
+        let text = "uint32_t f(uint32_t a1)\n{\n    uint32_t r4; // = r4 at entry\n    uint64_t r6; // = r6 at entry\n    uint32_t r12; // = r12 at entry\n    uint32_t v1;\n\n    v1 = g(a1, r4, r6, r12);\n    return v1;\n}\n";
+        let out = entry_params(text);
+        assert_eq!(
+            out,
+            "uint32_t f(uint32_t a1, uint32_t a2, uint32_t a3, uint64_t a4)\n{\n    uint32_t r12; // = r12 at entry\n    uint32_t v1;\n\n    v1 = g(a1, a2, a4, r12);\n    return v1;\n}\n"
+        );
+    }
+
+    #[test]
+    fn trim_params_drops_leftover_registers_from_likely_calls() {
+        let text = "uint32_t f(uint32_t a1, uint32_t a2)\n{\n    ((fn_t)*(uint32_u *)(*(uint32_u *)v3 + 4))(v3, a2, r5, r6) /* likely */;\n    ((fn_t)*(uint32_u *)v4)(v4, a1) /* likely */;\n    return a1;\n}\n";
+        let out = trim_params(text);
+        assert!(out.contains("((fn_t)*(uint32_u *)(*(uint32_u *)v3 + 4))(v3) /* likely */;"), "{out}");
+        assert!(out.contains("((fn_t)*(uint32_u *)v4)(v4, a1) /* likely */;"), "{out}");
     }
 
     #[test]
