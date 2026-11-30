@@ -926,6 +926,8 @@ fn seed_batch(
                     moves.extend(lower::lift_moves(&best.text));
                 } else if m == "wide64" {
                     moves.extend(lower::wide64_moves(&best.text));
+                } else if m == "sbit" {
+                    moves.extend(lower::sign_bit_moves(&best.text));
                 } else if m == "order" {
                     if best.percent >= project.seed_site_min {
                         moves.extend(

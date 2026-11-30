@@ -881,6 +881,7 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend(hoist_sites(text, false).into_iter().map(|i| format!("hoistelse@{i}")));
     out.extend((0..lift_sites(text).len()).map(|i| format!("lift@{i}")));
     out.extend((0..NARROWED_FIELD.find_iter(text).count()).map(|i| format!("wide64@{i}")));
+    out.extend(sign_bit_moves(text));
     out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
     out.extend((0..likely_calls(text).len()).map(|i| format!("cut@{i}")));
     out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
@@ -1302,6 +1303,25 @@ fn cast_compare(text: &str, site: usize, kind: &str) -> String {
         cast(&text[rs..re]),
         &text[re..]
     )
+}
+
+fn sign_tests(text: &str) -> Vec<(usize, usize, usize, usize)> {
+    compares(text)
+        .into_iter()
+        .filter(|&(_, le, rs, re)| {
+            &text[rs..re] == "0" && matches!(text[le..rs].trim(), ">=" | "<")
+        })
+        .collect()
+}
+
+pub fn sign_bit_moves(text: &str) -> Vec<String> {
+    (0..sign_tests(text).len()).map(|i| format!("sbit@{i}")).collect()
+}
+
+fn sign_bit(text: &str, site: usize) -> String {
+    let Some(&(ls, le, rs, re)) = sign_tests(text).get(site) else { return text.to_string() };
+    let op = if text[le..rs].trim() == ">=" { "==" } else { "!=" };
+    format!("{}(({}) & 0x80000000) {op} 0{}", &text[..ls], &text[ls..le], &text[re..])
 }
 
 fn zero_tests(text: &str) -> Vec<(usize, usize)> {
@@ -2279,6 +2299,10 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Ok(site) => preload(&text, site, false),
                 Err(_) => bail!("bad preload site {other:?}"),
             },
+            other if other.starts_with("sbit@") => match other[5..].parse() {
+                Ok(i) => sign_bit(&text, i),
+                Err(_) => bail!("bad sbit site {other:?}"),
+            },
             other if other.starts_with("wide64@") => match other[7..].parse() {
                 Ok(i) => widen_field(&text, Some(i)),
                 Err(_) => bail!("bad wide64 site {other:?}"),
@@ -2633,6 +2657,22 @@ mod tests {
             apply(text, &["pre-args".to_string()])
                 .unwrap()
                 .contains("v3 = fn_8258FBE8(v4, (uint32_t)a3);")
+        );
+    }
+
+    #[test]
+    fn sbit_tests_the_sign_bit_with_a_mask() {
+        let text = "void f(int a1, int a2)\n{\n    if ((int32_t)a1 >= 0) {\n        g(1);\n    }\n    if (a1 + a2 < 0) {\n        g(2);\n    }\n}\n";
+        assert_eq!(sign_bit_moves(text), vec!["sbit@0", "sbit@1"]);
+        assert!(
+            apply(text, &["sbit@0".to_string()])
+                .unwrap()
+                .contains("if ((((int32_t)a1) & 0x80000000) == 0) {")
+        );
+        assert!(
+            apply(text, &["sbit@1".to_string()])
+                .unwrap()
+                .contains("if (((a1 + a2) & 0x80000000) != 0) {")
         );
     }
 
