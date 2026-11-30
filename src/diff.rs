@@ -67,6 +67,34 @@ fn marker(kind: InstructionDiffKind) -> char {
     }
 }
 
+thread_local! {
+    static FOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn folds(target: &Path, base: &Path, base_raw: &[u8]) -> Vec<String> {
+    if FOLDING.with(|f| f.get()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (from, to) in crate::link::folded(base_raw) {
+        let path = target.parent().map(|d| d.join(format!("{to}.obj"))).filter(|p| p.is_file());
+        let Some(path) = path else {
+            out.push(format!("{from} has no target {to}"));
+            continue;
+        };
+        FOLDING.with(|f| f.set(true));
+        let quiet = Options { context: None, json: false };
+        let result = diff(&path, base, &to, Some(&to), &quiet);
+        FOLDING.with(|f| f.set(false));
+        match result {
+            Ok(o) if o.exact => {}
+            Ok(o) => out.push(format!("{from} is {:.2}% of {to}", o.percent)),
+            Err(e) => out.push(format!("{from} vs {to}: {e}")),
+        }
+    }
+    out
+}
+
 pub fn diff(
     target: &Path,
     base: &Path,
@@ -81,6 +109,7 @@ pub fn diff(
     };
     let target_raw = read(target)?;
     let mut base_raw = read(base)?;
+    let folds = folds(target, base, &base_raw);
     let funclet = crate::link::is_funclet(&target_raw, symbol);
     if funclet || crate::link::has_unwinds(&base_raw) {
         let layout = target.parent().and_then(|dir| crate::link::eh_layout(dir, symbol));
@@ -115,7 +144,7 @@ pub fn diff(
         bail!("{symbol} was not paired with a base symbol");
     }
     let mut percent = ldiff.match_percent.unwrap_or(0.0);
-    if !paired.differ.is_empty() {
+    if !paired.differ.is_empty() || !folds.is_empty() {
         percent = percent.min(99.99);
     }
     let rows = ldiff.instruction_rows.len().min(rdiff.instruction_rows.len());
@@ -124,7 +153,10 @@ pub fn diff(
         .collect();
     let target_size = target_obj.symbols[target_index].size;
     let base_size = base_obj.symbols[base_index].size;
-    let exact = changed.is_empty() && target_size == base_size && paired.differ.is_empty();
+    let exact = changed.is_empty()
+        && target_size == base_size
+        && paired.differ.is_empty()
+        && folds.is_empty();
     let mut text = String::new();
     if options.json {
         let lines: Vec<serde_json::Value> = changed
@@ -147,6 +179,7 @@ pub fn diff(
             "base_size": base_size,
             "diffs": lines,
             "tables": paired.differ,
+            "folds": folds,
         });
         let _ = writeln!(text, "{out}");
         return Ok(Outcome { exact, percent, text });
@@ -159,6 +192,9 @@ pub fn diff(
     );
     for table in &paired.differ {
         let _ = writeln!(text, "~ table {table}");
+    }
+    for fold in &folds {
+        let _ = writeln!(text, "~ folded {fold}");
     }
     let show = |i: usize| match options.context {
         None => true,

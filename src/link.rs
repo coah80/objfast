@@ -240,6 +240,20 @@ fn aliases(d: &[u8]) -> crate::carve::Names {
     names
 }
 
+pub fn folded(d: &[u8]) -> Vec<(String, String)> {
+    let Some(h) = header(d) else { return Vec::new() };
+    let Some(syms) = symbols(d, &h) else { return Vec::new() };
+    let mut out: Vec<(String, String)> = aliases(d)
+        .into_iter()
+        .map(|(from, to)| {
+            (String::from_utf8_lossy(&from).into_owned(), String::from_utf8_lossy(&to).into_owned())
+        })
+        .filter(|(from, _)| syms.iter().flatten().any(|s| &s.name == from && s.section >= 1))
+        .collect();
+    out.sort();
+    out
+}
+
 fn unwinds(d: &[u8], parent: &str) -> Vec<String> {
     let Some(h) = header(d) else { return Vec::new() };
     let Some(syms) = symbols(d, &h) else { return Vec::new() };
@@ -288,7 +302,12 @@ pub fn prepare_base(base: &[u8], parent: Option<&str>, funclets: &[String]) -> V
     let mut names = aliases(base);
     let mut renamed = Vec::new();
     if let Some(parent) = parent {
-        for (from, to) in unwinds(base, parent).into_iter().zip(funclets) {
+        let own = names
+            .iter()
+            .find(|(_, to)| to.as_slice() == parent.as_bytes())
+            .map(|(from, _)| String::from_utf8_lossy(from).into_owned())
+            .unwrap_or_else(|| parent.to_string());
+        for (from, to) in unwinds(base, &own).into_iter().zip(funclets) {
             names.insert(from.into_bytes(), to.as_bytes().to_vec());
             renamed.push(to.clone());
         }
