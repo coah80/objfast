@@ -6,11 +6,16 @@ static WHILE_NONZERO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\} while \((?:\((?:u?int(?:32|64)_t)\))?(\w+) != 0\);$").unwrap()
 });
 static STEP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\w+) = (?:\(void \*\)\(\(uint32_t\)(\w+) ([+-]) (\d+)\)|(\w+) ([+-]) (\d+));$").unwrap()
+    Regex::new(r"^(\w+) = (?:\(void \*\)\(\(uint32_t\)(\w+) ([+-]) (\d+)\)|(\w+) ([+-]) (\d+));$")
+        .unwrap()
 });
-static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\w+) (?:[-+*/&|^]|<<|>>)?= ").unwrap());
+static ASSIGNED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(\w+) (?:[-+*/&|^]|<<|>>)?= ").unwrap());
 static COPY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\*\((u?int(?:8|16|32|64)_[tu]) \*\)(\w+) = \*\((u?int(?:8|16|32|64)_[tu]) \*\)(\w+);$").unwrap()
+    Regex::new(
+        r"^\*\((u?int(?:8|16|32|64)_[tu]) \*\)(\w+) = \*\((u?int(?:8|16|32|64)_[tu]) \*\)(\w+);$",
+    )
+    .unwrap()
 });
 static WHILE_BELOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\} while \(\((u?int32_t)\)(\w+) < (0x[0-9a-f]+|\d+)\);$").unwrap()
@@ -58,7 +63,8 @@ fn find_counted(lines: &[String], open: usize) -> Option<Counted> {
     }
     let counter = WHILE_NONZERO.captures(lines[close].trim())?[1].to_string();
     let dec = close - 1;
-    if lines[dec].trim() != format!("{counter} = {counter} - 1;") || indent(&lines[dec]) != ind + 4 {
+    if lines[dec].trim() != format!("{counter} = {counter} - 1;") || indent(&lines[dec]) != ind + 4
+    {
         return None;
     }
     let body = &lines[open + 1..dec];
@@ -153,7 +159,8 @@ fn shifted(line: &str, name: &str, by: &str) -> String {
         if w.as_str() != name {
             continue;
         }
-        let start = if line[..w.start()].ends_with(CAST) { w.start() - CAST.len() } else { w.start() };
+        let start =
+            if line[..w.start()].ends_with(CAST) { w.start() - CAST.len() } else { w.start() };
         if start < last {
             continue;
         }
@@ -189,9 +196,11 @@ pub fn counted(text: &str, unsigned: bool) -> String {
         let index = fresh_name(&format!("{joined}\n{}", declared.join("\n")), "i");
         let ind = " ".repeat(indent(&lines[open]));
         apply_steps(&mut lines, found.open, found.close - 1, &found.steps, &index);
-        let drop: Vec<usize> = found.steps.iter().map(|s| s.line).chain([found.close - 1]).collect();
+        let drop: Vec<usize> =
+            found.steps.iter().map(|s| s.line).chain([found.close - 1]).collect();
         lines[found.close] = format!("{ind}}}");
-        lines[found.open] = format!("{ind}for ({index} = 0; {index} < {}; {index}++) {{", found.count);
+        lines[found.open] =
+            format!("{ind}for ({index} = 0; {index} < {}; {index}++) {{", found.count);
         for &d in drop.iter().rev() {
             lines.remove(d);
         }
@@ -224,14 +233,21 @@ pub fn copy_structs(text: &str) -> String {
         if body.len() != 3 || found.steps.len() != 2 {
             continue;
         }
-        let Some(copy) = body.iter().find(|j| !found.steps.iter().any(|s| s.line == **j)) else { continue };
+        let Some(copy) = body.iter().find(|j| !found.steps.iter().any(|s| s.line == **j)) else {
+            continue;
+        };
         let Some(c) = COPY.captures(lines[*copy].trim()) else { continue };
         let (ty, dst, src_ty, src) = (c[1].to_string(), c[2].to_string(), &c[3], c[4].to_string());
         if ty.trim_end_matches(['t', 'u']) != src_ty.trim_end_matches(['t', 'u']) {
             continue;
         }
         let word = format!("{}_t", ty.trim_end_matches(['t', 'u']).trim_end_matches('_'));
-        let bits: i64 = word.trim_start_matches('u').trim_start_matches("int").trim_end_matches("_t").parse().unwrap_or(0);
+        let bits: i64 = word
+            .trim_start_matches('u')
+            .trim_start_matches("int")
+            .trim_end_matches("_t")
+            .parse()
+            .unwrap_or(0);
         let width = bits / 8;
         let step_of = |n: &str| found.steps.iter().find(|s| s.name == n);
         let (Some(ds), Some(ss)) = (step_of(&dst), step_of(&src)) else { continue };
@@ -349,7 +365,8 @@ pub fn upcount(text: &str, all: bool) -> String {
         let joined = lines.join("\n");
         let index = fresh_name(&format!("{joined}\n{}", declared.join("\n")), "i");
         let ind = " ".repeat(indent(&lines[open]));
-        let scaled = if found.step == 1 { index.clone() } else { format!("({index} * {})", found.step) };
+        let scaled =
+            if found.step == 1 { index.clone() } else { format!("({index} * {})", found.step) };
         let cast = format!("({}){}", found.ty, found.var);
         let plain = format!("(uint32_t){}", found.var);
         for j in found.open + 1..found.at {
@@ -366,7 +383,8 @@ pub fn upcount(text: &str, all: bool) -> String {
             out.push_str(&line[last..]);
             lines[j] = out;
         }
-        let steps = if all { steps_in(&lines, found.open, found.close, &[found.at]) } else { Vec::new() };
+        let steps =
+            if all { steps_in(&lines, found.open, found.close, &[found.at]) } else { Vec::new() };
         apply_steps(&mut lines, found.open, found.close, &steps, &index);
         let mut drop: Vec<usize> = steps.iter().map(|s| s.line).chain([found.at]).collect();
         drop.sort_unstable();
@@ -447,6 +465,8 @@ mod tests {
     #[test]
     fn loops_with_live_pointers_stay() {
         let text = "uint32_t f(uint32_t a1)\n{\n    uint32_t v1, v2;\n\n    v1 = a1;\n    v2 = 4;\n    do {\n        v1 = v1 + 4;\n        *(uint32_u *)v1 = 0;\n        v2 = v2 - 1;\n    } while (v2 != 0);\n    return v1;\n}\n";
-        assert!(counted(text, false).contains("for (i1 = 0; i1 < 4; i1++) {\n        v1 = v1 + 4;"));
+        assert!(
+            counted(text, false).contains("for (i1 = 0; i1 < 4; i1++) {\n        v1 = v1 + 4;")
+        );
     }
 }

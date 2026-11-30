@@ -509,7 +509,11 @@ fn entry_params(text: &str) -> String {
         format!("{}{}){}", &text[..line + open + 1], params.join(", "), &text[head.len()..body]);
     let rest = ENTRY_REG
         .replace_all(&text[body..], |c: &Captures| {
-            if c[3].parse::<usize>().is_ok_and(|r| (3..=10).contains(&r)) { String::new() } else { c[0].to_string() }
+            if c[3].parse::<usize>().is_ok_and(|r| (3..=10).contains(&r)) {
+                String::new()
+            } else {
+                c[0].to_string()
+            }
         })
         .into_owned();
     out.push_str(&rest);
@@ -654,7 +658,8 @@ fn independent(lines: &[&str], from: usize, to: usize) -> bool {
     let moved = lines[from];
     let crossed = if to < from { to..from } else { from + 1..to + 1 };
     lines[crossed].iter().all(|line| {
-        !set(moved).is_some_and(|name| mentions(line, &name)) && !set(line).is_some_and(|name| mentions(moved, &name))
+        !set(moved).is_some_and(|name| mentions(line, &name))
+            && !set(line).is_some_and(|name| mentions(moved, &name))
     })
 }
 
@@ -1147,7 +1152,8 @@ fn float_literal(bits: u32) -> Option<String> {
         return None;
     }
     let text = format!("{f:?}");
-    let digits = text.trim_start_matches('-').split('e').next()?.chars().filter(char::is_ascii_digit);
+    let digits =
+        text.trim_start_matches('-').split('e').next()?.chars().filter(char::is_ascii_digit);
     let significant = digits.skip_while(|c| *c == '0').count();
     (significant <= 7).then(|| format!("{text}f"))
 }
@@ -1170,7 +1176,12 @@ static CALL_THEN_RETURN: LazyLock<Regex> = LazyLock::new(|| {
 
 fn return_call(text: &str) -> String {
     let body = body_start(text);
-    if text[..body].trim_end_matches(['{', '\n']).rsplit('\n').next().is_some_and(|l| l.starts_with("void ") && !l.starts_with("void *")) {
+    if text[..body]
+        .trim_end_matches(['{', '\n'])
+        .rsplit('\n')
+        .next()
+        .is_some_and(|l| l.starts_with("void ") && !l.starts_with("void *"))
+    {
         return text.to_string();
     }
     let rest = CALL_THEN_RETURN.replace_all(&text[body..], |c: &Captures| {
@@ -1329,8 +1340,10 @@ fn swap_arms(text: &str, site: usize) -> String {
     out.join("\n")
 }
 
-static ARM_SET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([ \t]+)(\w+) = ((?:\(\w+\) ?)*(?:0x[0-9a-fA-F]+[uUlL]*|-?\d+[uUlL]*|\w+));$").unwrap());
+static ARM_SET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([ \t]+)(\w+) = ((?:\(\w+\) ?)*(?:0x[0-9a-fA-F]+[uUlL]*|-?\d+[uUlL]*|\w+));$")
+        .unwrap()
+});
 
 fn mentions(line: &str, name: &str) -> bool {
     line.match_indices(name).any(|(i, _)| {
@@ -1347,7 +1360,9 @@ fn hoistable(lines: &[&str], (head, middle, end): (usize, usize, usize), from_th
         return false;
     }
     let inner = format!("{}    ", &c[1]);
-    let (Some(a), Some(b)) = (ARM_SET.captures(lines[middle - 1]), ARM_SET.captures(lines[end - 1])) else {
+    let (Some(a), Some(b)) =
+        (ARM_SET.captures(lines[middle - 1]), ARM_SET.captures(lines[end - 1]))
+    else {
         return false;
     };
     if a[1] != *inner || b[1] != *inner || a[2] != b[2] {
@@ -1355,7 +1370,11 @@ fn hoistable(lines: &[&str], (head, middle, end): (usize, usize, usize), from_th
     }
     let name = &a[2];
     let moved = if from_then { &a[3] } else { &b[3] };
-    let source = moved.trim_start_matches(|ch: char| ch == '(' || ch == ' ').rsplit([')', ' ']).next().unwrap_or("");
+    let source = moved
+        .trim_start_matches(|ch: char| ch == '(' || ch == ' ')
+        .rsplit([')', ' '])
+        .next()
+        .unwrap_or("");
     let plain = source.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_');
     if plain && source == name {
         return false;
@@ -1388,7 +1407,8 @@ fn hoist(text: &str, site: usize, from_then: bool) -> String {
     let moved = if from_then { middle - 1 } else { end - 1 };
     let mut out: Vec<String> = lines[..head].iter().map(|l| l.to_string()).collect();
     out.push(format!("{indent}{}", lines[moved].trim_start()));
-    let then_arm: Vec<&str> = (head + 1..middle).filter(|&j| j != moved).map(|j| lines[j]).collect();
+    let then_arm: Vec<&str> =
+        (head + 1..middle).filter(|&j| j != moved).map(|j| lines[j]).collect();
     let else_arm: Vec<&str> = (middle + 1..end).filter(|&j| j != moved).map(|j| lines[j]).collect();
     if then_arm.is_empty() {
         out.push(format!("{}{}{}{}", indent, &c[2], negate(&c[3]), &c[4]));
@@ -1420,9 +1440,13 @@ fn hoist_all(text: &str, from_then: bool) -> String {
 
 static CALL_OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfn_[0-9A-F]{8}\(").unwrap());
 static LOAD_ARG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\(uint32_t\))?(?:\w+->f0x[0-9a-f]+_32|\*\(uint32_u \*\)(?:\w+|\(\w+ \+ \d+\)))$").unwrap()
+    Regex::new(
+        r"^(?:\(uint32_t\))?(?:\w+->f0x[0-9a-f]+_32|\*\(uint32_u \*\)(?:\w+|\(\w+ \+ \d+\)))$",
+    )
+    .unwrap()
 });
-static STATEMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([ \t]+)([^ \t}].*;|if \(.*\) \{)$").unwrap());
+static STATEMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([ \t]+)([^ \t}].*;|if \(.*\) \{)$").unwrap());
 static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]+(\w+) = ").unwrap());
 static V_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bv(\d+)\b").unwrap());
 
@@ -1463,7 +1487,9 @@ fn preload(text: &str, site: usize, earlier: bool) -> String {
     let Some(&(s, e)) = load_args(text).get(site) else { return text.to_string() };
     let arg = &text[s..e];
     let line_start = text[..s].rfind('\n').map_or(0, |i| i + 1);
-    let Some(c) = STATEMENT.captures(&text[line_start..text[s..].find('\n').map_or(text.len(), |i| s + i)]) else {
+    let Some(c) =
+        STATEMENT.captures(&text[line_start..text[s..].find('\n').map_or(text.len(), |i| s + i)])
+    else {
         return text.to_string();
     };
     let indent = c[1].to_string();
@@ -1472,7 +1498,8 @@ fn preload(text: &str, site: usize, earlier: bool) -> String {
         let Some(prev_end) = line_start.checked_sub(1) else { return text.to_string() };
         let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
         let prev = &text[prev_start..prev_end];
-        let same_indent = prev.strip_prefix(indent.as_str()).is_some_and(|r| !r.starts_with([' ', '\t', '}']));
+        let same_indent =
+            prev.strip_prefix(indent.as_str()).is_some_and(|r| !r.starts_with([' ', '\t', '}']));
         if !same_indent || !prev.ends_with(';') || prev.trim_start().starts_with("return") {
             return text.to_string();
         }
@@ -1481,7 +1508,11 @@ fn preload(text: &str, site: usize, earlier: bool) -> String {
         }
         at = prev_start;
     }
-    let next = V_NAME.captures_iter(text).filter_map(|c| c[1].parse::<u32>().ok()).max().map_or(1, |n| n + 1);
+    let next = V_NAME
+        .captures_iter(text)
+        .filter_map(|c| c[1].parse::<u32>().ok())
+        .max()
+        .map_or(1, |n| n + 1);
     let name = format!("v{next}");
     let mut out = String::with_capacity(text.len() + 64);
     let body = body_start(text);
@@ -1787,10 +1818,22 @@ fn trim_args(text: &str) -> String {
     format!("{}{}", &text[..body], trimmed)
 }
 
-static LEFTOVER_ARG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\(uint32_t\))?(?:a(\d+)|r(?:[3-9]|10)|__noarg|__clobbered_\w+)$").unwrap());
+static LEFTOVER_ARG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\(uint32_t\))?(?:a(\d+)|r(?:[3-9]|10)|__noarg|__clobbered_\w+)$").unwrap()
+});
+
+static HOLE_ARG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:__noarg|__clobbered_\w+)$").unwrap());
 
 fn trim_params(text: &str) -> String {
+    trim_likely(text, false)
+}
+
+fn cut_holes(text: &str) -> String {
+    trim_likely(text, true)
+}
+
+fn trim_likely(text: &str, holes: bool) -> String {
     let body = body_start(text);
     let bytes = text.as_bytes();
     let mut cuts = Vec::new();
@@ -1814,6 +1857,14 @@ fn trim_params(text: &str) -> String {
             }
         }
         let mut keep = args.len();
+        if holes {
+            let first =
+                args.iter().skip(1).position(|&(s, e)| HOLE_ARG.is_match(text[s..e].trim()));
+            match first {
+                Some(at) => keep = at + 1,
+                None => continue,
+            }
+        }
         while keep > 1 {
             let (s, e) = args[keep - 1];
             let Some(c) = LEFTOVER_ARG.captures(text[s..e].trim()) else { break };
@@ -1863,7 +1914,7 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 35] = [
+const ORDER: [&str; 36] = [
     "shadow-param",
     "entry-params",
     "stack-params",
@@ -1897,6 +1948,7 @@ const ORDER: [&str; 35] = [
     "reverse-locals",
     "trim-args",
     "trim-params",
+    "cut-holes",
     "void-ret",
     "prototypes",
 ];
@@ -1926,6 +1978,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "pre-args" => preload_all(&text),
             "trim-args" => trim_args(&text),
             "trim-params" => trim_params(&text),
+            "cut-holes" => cut_holes(&text),
             "void-ret" => void_result(&text),
             "shadow-param" => shadow_param(&text),
             "stack-params" => stack_params(&text),
@@ -2055,7 +2108,9 @@ mod tests {
     #[test]
     fn calls_returning_their_first_argument_return_the_call() {
         assert_eq!(
-            return_call("void *f(struct s *a1, uint64_t a2)\n{\n    fn_82AF98F0((uint32_t)a1, 78, a2) /* likely */;\n    return (void *)a1;\n}\n"),
+            return_call(
+                "void *f(struct s *a1, uint64_t a2)\n{\n    fn_82AF98F0((uint32_t)a1, 78, a2) /* likely */;\n    return (void *)a1;\n}\n"
+            ),
             "void *f(struct s *a1, uint64_t a2)\n{\n    return (void *)fn_82AF98F0((uint32_t)a1, 78, a2);\n}\n"
         );
         let other = "void *f(void *a1, void *a2)\n{\n    g(a2);\n    return (void *)a1;\n}\n";
@@ -2069,7 +2124,9 @@ mod tests {
     #[test]
     fn float_bit_stores_become_float_literals() {
         assert_eq!(
-            float_stores("void f(void *a1)\n{\n    v1->f0x20_32 = 0x3e4ccccd;\n    local_10 = 0x3f800000;\n    *(uint32_u *)(v2 + 4) = 0xbf000000;\n    v1->f0x24_32 = 0x80045001;\n    v3 = 0x3f800000;\n}\n"),
+            float_stores(
+                "void f(void *a1)\n{\n    v1->f0x20_32 = 0x3e4ccccd;\n    local_10 = 0x3f800000;\n    *(uint32_u *)(v2 + 4) = 0xbf000000;\n    v1->f0x24_32 = 0x80045001;\n    v3 = 0x3f800000;\n}\n"
+            ),
             "void f(void *a1)\n{\n    *(float *)&v1->f0x20_32 = 0.2f;\n    *(float *)&local_10 = 1.0f;\n    *(float *)&*(uint32_u *)(v2 + 4) = -0.5f;\n    v1->f0x24_32 = 0x80045001;\n    v3 = 0x3f800000;\n}\n"
         );
     }
@@ -2077,7 +2134,9 @@ mod tests {
     #[test]
     fn narrow_params_widen_with_casts() {
         assert_eq!(
-            widen_params("int f(void *a1, uint8_t a2, int16_t a3)\n{\n    if (a2 != 0) {\n        g(a1, a3, a2);\n    }\n}\n"),
+            widen_params(
+                "int f(void *a1, uint8_t a2, int16_t a3)\n{\n    if (a2 != 0) {\n        g(a1, a3, a2);\n    }\n}\n"
+            ),
             "int f(void *a1, uint32_t a2, uint32_t a3)\n{\n    if (((uint8_t)a2) != 0) {\n        g(a1, ((int16_t)a3), ((uint8_t)a2));\n    }\n}\n"
         );
     }
@@ -2085,19 +2144,27 @@ mod tests {
     #[test]
     fn vector_idioms_become_intrinsics() {
         assert_eq!(
-            lower("    v1 = shl128(*(uint128_u *)(v30 & 0xfffffff0), (uint128_t)(v30 & 0xf) << 3);\n"),
+            lower(
+                "    v1 = shl128(*(uint128_u *)(v30 & 0xfffffff0), (uint128_t)(v30 & 0xf) << 3);\n"
+            ),
             "    v1 = __lvlx((void *)(v30), 0);\n"
         );
         assert_eq!(
-            lower("    v2 = v_fmul32x4(v_shuffle32x4(v4, v4, 3, 3, 3, 3), v_shuffle32x4(v5, v5, 0, 0, 0, 0));\n    v3 = (uint128_t)0;\n"),
+            lower(
+                "    v2 = v_fmul32x4(v_shuffle32x4(v4, v4, 3, 3, 3, 3), v_shuffle32x4(v5, v5, 0, 0, 0, 0));\n    v3 = (uint128_t)0;\n"
+            ),
             "    v2 = v_fmul32x4(__vspltw(v4, 0), __vspltw(v5, 3));\n    v3 = (uint128_t)0;\n"
         );
         assert_eq!(
-            lower("    *(uint128_u *)((v2 + 16) & 0xfffffff0) = *(uint128_u *)(a1 & 0xfffffff0);\n"),
+            lower(
+                "    *(uint128_u *)((v2 + 16) & 0xfffffff0) = *(uint128_u *)(a1 & 0xfffffff0);\n"
+            ),
             "    *(uint128_u *)((v2 + 16)) = *(uint128_u *)(a1);\n"
         );
         assert_eq!(
-            lower("    v1 = shl128(*(uint128_u *)(v30 & 0xfffffff0), (uint128_t)(v31 & 0xf) << 3);\n    x = v_shuffle32x4(v55, v55, 2, 3, 2, 3);\n"),
+            lower(
+                "    v1 = shl128(*(uint128_u *)(v30 & 0xfffffff0), (uint128_t)(v31 & 0xf) << 3);\n    x = v_shuffle32x4(v55, v55, 2, 3, 2, 3);\n"
+            ),
             "    v1 = shl128(*(uint128_u *)(v30), (uint128_t)(v31 & 0xf) << 3);\n    x = v_shuffle32x4(v55, v55, 2, 3, 2, 3);\n"
         );
     }
@@ -2187,10 +2254,21 @@ mod tests {
     }
 
     #[test]
+    fn cut_holes_ends_likely_calls_at_the_first_unset_register() {
+        let text = "void f(int a1, int a2, int a3)\n{\n    ((fn_t)g)(a1, 1, a3, __noarg, v2) /* likely */;\n    ((fn_t)h)(a1, v2) /* likely */;\n}\n";
+        let out = apply(text, &["cut-holes".to_string()]).unwrap();
+        assert!(out.contains("((fn_t)g)(a1, 1) /* likely */;"), "{out}");
+        assert!(out.contains("((fn_t)h)(a1, v2) /* likely */;"), "{out}");
+    }
+
+    #[test]
     fn trim_params_drops_leftover_registers_from_likely_calls() {
         let text = "uint32_t f(uint32_t a1, uint32_t a2)\n{\n    ((fn_t)*(uint32_u *)(*(uint32_u *)v3 + 4))(v3, a2, r5, r6) /* likely */;\n    ((fn_t)*(uint32_u *)v4)(v4, a1) /* likely */;\n    return a1;\n}\n";
         let out = trim_params(text);
-        assert!(out.contains("((fn_t)*(uint32_u *)(*(uint32_u *)v3 + 4))(v3) /* likely */;"), "{out}");
+        assert!(
+            out.contains("((fn_t)*(uint32_u *)(*(uint32_u *)v3 + 4))(v3) /* likely */;"),
+            "{out}"
+        );
         assert!(out.contains("((fn_t)*(uint32_u *)v4)(v4, a1) /* likely */;"), "{out}");
     }
 
@@ -2242,7 +2320,10 @@ mod tests {
         let other = apply(text, &["hoist-else".to_string()]).unwrap();
         assert!(other.contains("    v3 = 0x80004003;\n    if (a2 != 0) {\n        *a2 = a1;\n        v3 = 0;\n    }\n    return"), "{other}");
         let reads = text.replace("*a2 = a1;", "*a2 = v3;");
-        assert_eq!(apply(&reads, &["hoist-then".to_string()]).unwrap(), apply(&reads, &[]).unwrap());
+        assert_eq!(
+            apply(&reads, &["hoist-then".to_string()]).unwrap(),
+            apply(&reads, &[]).unwrap()
+        );
         assert!(sites(text).contains(&"hoist@0".to_string()));
         assert!(sites(text).contains(&"hoistelse@0".to_string()));
     }
@@ -2254,10 +2335,20 @@ mod tests {
         assert!(here.contains("{\n    uint32_t v4;\n"), "{here}");
         assert!(here.contains("    v2 = v1->f0x19e8_32;\n    v4 = v1->f0x19b4_32;\n    v3 = fn_8258FBE8(v4, (uint32_t)a3);\n"), "{here}");
         let earlier = apply(text, &["pre2@0".to_string()]).unwrap();
-        assert!(earlier.contains("    v1 = a1;\n    v4 = v1->f0x19b4_32;\n    v2 = v1->f0x19e8_32;\n"), "{earlier}");
+        assert!(
+            earlier.contains("    v1 = a1;\n    v4 = v1->f0x19b4_32;\n    v2 = v1->f0x19e8_32;\n"),
+            "{earlier}"
+        );
         let blocked = text.replace("    v2 = v1->f0x19e8_32;\n", "");
-        assert_eq!(apply(&blocked, &["pre2@0".to_string()]).unwrap(), apply(&blocked, &[]).unwrap());
-        assert!(apply(text, &["pre-args".to_string()]).unwrap().contains("v3 = fn_8258FBE8(v4, (uint32_t)a3);"));
+        assert_eq!(
+            apply(&blocked, &["pre2@0".to_string()]).unwrap(),
+            apply(&blocked, &[]).unwrap()
+        );
+        assert!(
+            apply(text, &["pre-args".to_string()])
+                .unwrap()
+                .contains("v3 = fn_8258FBE8(v4, (uint32_t)a3);")
+        );
     }
 
     #[test]

@@ -466,7 +466,8 @@ impl Translator {
         let mut defines = String::new();
         for name in &used {
             let global = &self.globals[name];
-            match self.anchored(global.address, refs, anchors).filter(|_| !self.symbols.is_empty()) {
+            match self.anchored(global.address, refs, anchors).filter(|_| !self.symbols.is_empty())
+            {
                 Some((offset, symbol)) => {
                     bases.insert(symbol.to_string());
                     let at = match offset {
@@ -664,7 +665,9 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         }
     }
     for (name, status, info) in results.iter_mut() {
-        if let Some((was, was_info)) = earlier.get(name.as_str()).filter(|(was, _)| *was != "noseed") {
+        if let Some((was, was_info)) =
+            earlier.get(name.as_str()).filter(|(was, _)| *was != "noseed")
+        {
             if *status == "noseed" {
                 *status = STATUSES.iter().find(|s| *s == was).copied().unwrap_or("diff");
                 *info = was_info.to_string();
@@ -846,13 +849,18 @@ fn seed_batch(
     for entry in chunk {
         let name = entry.name.as_str();
         let translated = if let Some(ready) = plan.from.get(name) {
-            Translated { head: std::fs::read_to_string(ready)?, prototypes: String::new(), body: String::new() }
+            Translated {
+                head: std::fs::read_to_string(ready)?,
+                prototypes: String::new(),
+                body: String::new(),
+            }
         } else {
             let Some(path) = seeds.file_for(name) else {
                 rows.push((name.to_string(), "noseed", String::new()));
                 continue;
             };
-            let (refs, anchors) = references_and_anchors(&project.targets.join(format!("{name}.obj")));
+            let (refs, anchors) =
+                references_and_anchors(&project.targets.join(format!("{name}.obj")));
             translator.translate(&std::fs::read_to_string(path)?, name, &refs, &anchors)
         };
         jobs.push(Job {
@@ -872,7 +880,10 @@ fn seed_batch(
             let starts = project.seed_variants.iter().chain(resumed);
             let mut seen = HashSet::new();
             for transforms in starts.filter(|t| seen.insert(*t)) {
-                first.entry(flags).or_default().push(Attempt { job, transforms: transforms.clone() });
+                first
+                    .entry(flags)
+                    .or_default()
+                    .push(Attempt { job, transforms: transforms.clone() });
             }
         }
     }
