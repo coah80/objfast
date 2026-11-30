@@ -883,6 +883,9 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend((0..NARROWED_FIELD.find_iter(text).count()).map(|i| format!("wide64@{i}")));
     out.extend(sign_bit_moves(text));
     out.extend(sub_compare_moves(text));
+    out.extend(crate::idioms::early_moves(text));
+    out.extend(crate::idioms::unalias_moves(text));
+    out.extend(crate::idioms::recv_moves(text));
     out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
     out.extend((0..likely_calls(text).len()).map(|i| format!("cut@{i}")));
     out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
@@ -2299,6 +2302,10 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "plain-params" => plain_params(&text),
             "return-call" => return_call(&text),
             "copy-struct" => crate::loops::copy_structs(&text),
+            "undef32" => crate::idioms::undef32(&text),
+            "sgn" => crate::idioms::sign_shift(&text),
+            "mod" => crate::idioms::modulo(&text),
+            "forbreak" => crate::idioms::for_break(&text),
             "counted" => crate::loops::counted(&text, false),
             "counted-u" => crate::loops::counted(&text, true),
             "upcount" => crate::loops::upcount(&text, false),
@@ -2326,6 +2333,18 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             other if other.starts_with("pre@") => match other[4..].parse() {
                 Ok(site) => preload(&text, site, false),
                 Err(_) => bail!("bad preload site {other:?}"),
+            },
+            other if other.starts_with("early@") => match other[6..].parse() {
+                Ok(i) => crate::idioms::early(&text, i),
+                Err(_) => bail!("bad early site {other:?}"),
+            },
+            other if other.starts_with("unalias@") => match other[8..].parse() {
+                Ok(i) => crate::idioms::unalias(&text, i),
+                Err(_) => bail!("bad unalias site {other:?}"),
+            },
+            other if other.starts_with("recv@") => match other[5..].parse() {
+                Ok(i) => crate::idioms::recv(&text, i),
+                Err(_) => bail!("bad recv site {other:?}"),
             },
             other if other.starts_with("sub@") => match other[4..].parse() {
                 Ok(i) => sub_compare(&text, i, false),

@@ -1,0 +1,436 @@
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
+
+static UNDEF_HIGH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\(\((?:uint32_t|uint64_t)\)__undef32\(\) << 32\) \| (?:\(uint32_t\))?(\w+)")
+        .unwrap()
+});
+static UNDEF_STORE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]+[^\n;=]+ = __undef32\(\);\n").unwrap());
+static SIGN_SHIFT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" >> 31\) \^ 1\b").unwrap());
+static CAST_BEFORE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\((?:u?int(?:32|64)_t)\)$").unwrap());
+static DIVISION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]+(\w+) = (\w+) / \(?(\w+)\)?;\n").unwrap());
+static IF_OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([ \t]*)if \(.*\) \{$").unwrap());
+static ASSIGN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(v\d+) = (.+);$").unwrap());
+static ELSE_IF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\} else (if \(.*\) \{)$").unwrap());
+static RETURN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^return (\((?:[\w ]+\*?)\))?(\w+);$").unwrap());
+static ALIAS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^    (v\d+) = (a\d+);$").unwrap());
+static DECL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^    ((?:(?:const|volatile|struct|union|unsigned|signed) )*\w+) ([^=;()]+);$")
+        .unwrap()
+});
+static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Za-z_]\w*\b").unwrap());
+static RECEIVER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\(\(fn_t\)\*\(u?int32_u \*\)(?:",
+        r"\((?P<field>\w+)->f0x0_32(?: \+ (?:0x[0-9a-f]+|\d+))?\)",
+        r"|\(\*\(uint32_u \*\)\(uint32_t\)(?P<deref>\w+)(?: \+ (?:0x[0-9a-f]+|\d+))?\)",
+        r"|\*\(uint32_u \*\)\(uint32_t\)(?P<slot>\w+)",
+        r")\)\(\)"
+    ))
+    .unwrap()
+});
+static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\w+) = (\w+) \+ (\d+);$").unwrap());
+
+fn body_start(text: &str) -> usize {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        if line.trim_end() == "{" {
+            return at;
+        }
+    }
+    text.len()
+}
+
+fn mentions(text: &str, name: &str) -> usize {
+    WORD.find_iter(text).filter(|w| w.as_str() == name).count()
+}
+
+fn assigned(text: &str, name: &str) -> usize {
+    let pattern = format!(
+        r"(?m)(?:^[ \t]*{0} (?:[-+*/%&|^]|<<|>>)?= |&{0}\b|\b{0}\+\+|\b{0}--|\+\+{0}\b|--{0}\b)",
+        regex::escape(name)
+    );
+    Regex::new(&pattern).unwrap().find_iter(text).count()
+}
+
+fn matching_back(bytes: &[u8], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..=close).rev() {
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn undef32(text: &str) -> String {
+    let text = UNDEF_HIGH.replace_all(text, "$1");
+    UNDEF_STORE.replace_all(&text, "").into_owned()
+}
+
+pub fn sign_shift(text: &str) -> String {
+    let mut out = text.to_string();
+    let sites: Vec<(usize, usize)> =
+        SIGN_SHIFT.find_iter(text).map(|m| (m.start(), m.end())).collect();
+    for (start, end) in sites.into_iter().rev() {
+        let close = start + " >> 31".len();
+        let Some(open) = matching_back(out.as_bytes(), close) else { continue };
+        let inner = out[open + 1..start].to_string();
+        let from = CAST_BEFORE.find(&out[..open]).map_or(open, |m| m.start());
+        out.replace_range(from..end, &format!("((int32_t)({inner}) >= 0)"));
+    }
+    out
+}
+
+pub fn modulo(text: &str) -> String {
+    let mut out = text.to_string();
+    let divisions: Vec<(String, String, String, String)> = DIVISION
+        .captures_iter(text)
+        .map(|c| (c[0].to_string(), c[1].to_string(), c[2].to_string(), c[3].to_string()))
+        .collect();
+    for (line, quotient, dividend, divisor) in divisions {
+        let use_site = Regex::new(&format!(
+            r"\b{d} - (?:\({q}\)|{q}\b) \* (?:\({v}\)|{v}\b)",
+            d = regex::escape(&dividend),
+            q = regex::escape(&quotient),
+            v = regex::escape(&divisor)
+        ))
+        .unwrap();
+        if !use_site.is_match(&out) {
+            continue;
+        }
+        out = use_site.replace_all(&out, format!("{dividend} % {divisor}")).into_owned();
+        let without = out.replacen(&line, "", 1);
+        let body = body_start(&without);
+        let used = without[body..]
+            .lines()
+            .filter(|l| !DECL.is_match(l))
+            .any(|l| mentions(l, &quotient) > 0);
+        if !used {
+            out = without;
+        }
+    }
+    out
+}
+
+pub fn for_break(text: &str) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(rewritten) = rewrite_for_break(&lines, i) {
+            out.extend(rewritten.0);
+            i = rewritten.1;
+        } else {
+            out.push(lines[i].to_string());
+            i += 1;
+        }
+    }
+    out.concat()
+}
+
+fn rewrite_for_break(lines: &[&str], at: usize) -> Option<(Vec<String>, usize)> {
+    let head = lines[at].trim_end();
+    let indent = &head[..head.len() - head.trim_start().len()];
+    if head.trim_start() != "for (;;) {" {
+        return None;
+    }
+    let close = (at + 1..lines.len()).find(|&j| lines[j].trim_end() == format!("{indent}}}"))?;
+    let inner = format!("{indent}    ");
+    let deeper = format!("{indent}        ");
+    if close < at + 7 {
+        return None;
+    }
+    let tail: Vec<&str> = lines[close - 6..close].iter().map(|l| l.trim_end()).collect();
+    let mut k = 0;
+    let cond = tail[k].strip_prefix(&inner)?.strip_prefix("if (")?.strip_suffix(") {")?;
+    k += 1;
+    let step_line = tail[k].strip_prefix(&deeper)?;
+    let step = STEP.captures(step_line)?;
+    if step[1] != step[2] {
+        return None;
+    }
+    let (var, amount) = (step[1].to_string(), step[3].to_string());
+    k += 1;
+    if tail[k] != format!("{inner}}} else {{") {
+        return None;
+    }
+    k += 1;
+    let after = tail[k].strip_prefix(&deeper)?;
+    k += 1;
+    if tail[k] != format!("{deeper}break;") || tail[k + 1] != format!("{inner}}}") {
+        return None;
+    }
+    let body_end = close - 6;
+    if lines[at + 1..body_end].iter().any(|l| {
+        let t = l.trim();
+        t == "break;" || t == "continue;"
+    }) {
+        return None;
+    }
+    let advanced = Regex::new(&format!(
+        r"^(\(uint32_t\))?{v} \+ {n} != (.+)$",
+        v = regex::escape(&var),
+        n = regex::escape(&amount)
+    ))
+    .unwrap();
+    let c = advanced.captures(cond)?;
+    let test = format!("{}{} != {}", c.get(1).map_or("", |m| m.as_str()), var, &c[2]);
+    let mut out = vec![format!("{indent}do {{\n")];
+    out.extend(lines[at + 1..body_end].iter().map(|l| l.to_string()));
+    out.push(format!("{inner}{var} = {var} + {amount};\n"));
+    out.push(format!("{indent}}} while ({test});\n"));
+    out.push(format!("{indent}{after}\n"));
+    Some((out, close + 1))
+}
+
+fn early_sites(text: &str) -> Vec<usize> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    (0..lines.len()).filter(|&i| early_plan(&lines, i).is_some()).collect()
+}
+
+struct Early {
+    indent: String,
+    value: String,
+    cast: String,
+    else_if: Option<String>,
+    close: usize,
+}
+
+fn early_plan(lines: &[&str], i: usize) -> Option<Early> {
+    let head = lines.get(i)?.trim_end();
+    let indent = IF_OPEN.captures(head)?[1].to_string();
+    let inner = format!("{indent}    ");
+    let assign = ASSIGN.captures(lines.get(i + 1)?.trim_end().strip_prefix(&inner)?)?;
+    let var = assign[1].to_string();
+    let value = assign[2].to_string();
+    let joint = lines.get(i + 2)?.trim_end().strip_prefix(&indent)?;
+    let else_if =
+        if joint == "} else {" { None } else { Some(ELSE_IF.captures(joint)?[1].to_string()) };
+    let closing = format!("{indent}}}");
+    let close = (i + 3..lines.len()).find(|&j| lines[j].trim_end() == closing)?;
+    let next = (close + 1..lines.len()).find(|&j| !lines[j].trim().is_empty())?;
+    let ret = RETURN.captures(lines[next].trim_end().strip_prefix(&indent)?)?;
+    if ret[2] != var {
+        return None;
+    }
+    let cast = ret.get(1).map_or(String::new(), |m| m.as_str().to_string());
+    Some(Early { indent, value, cast, else_if, close })
+}
+
+pub fn early_moves(text: &str) -> Vec<String> {
+    (0..early_sites(text).len()).map(|i| format!("early@{i}")).collect()
+}
+
+pub fn early(text: &str, site: usize) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let Some(&i) = early_sites(text).get(site) else { return text.to_string() };
+    let Some(plan) = early_plan(&lines, i) else { return text.to_string() };
+    let indent = &plan.indent;
+    let value = if plan.cast.is_empty() {
+        plan.value.clone()
+    } else {
+        format!("{}({})", plan.cast, plan.value)
+    };
+    let mut out: Vec<String> = lines[..=i].iter().map(|l| l.to_string()).collect();
+    out.push(format!("{indent}    return {value};\n"));
+    out.push(format!("{indent}}}\n"));
+    match &plan.else_if {
+        Some(cond) => {
+            out.push(format!("{indent}{cond}\n"));
+            out.extend(lines[i + 3..].iter().map(|l| l.to_string()));
+        }
+        None => {
+            let inner = format!("{indent}    ");
+            for line in &lines[i + 3..plan.close] {
+                out.push(match line.strip_prefix(&inner) {
+                    Some(rest) => format!("{indent}{rest}"),
+                    None => line.to_string(),
+                });
+            }
+            out.extend(lines[plan.close + 1..].iter().map(|l| l.to_string()));
+        }
+    }
+    out.concat()
+}
+
+fn param_type(text: &str, name: &str) -> Option<String> {
+    let head = text[..body_start(text)].trim_end_matches(['{', '\n', ' ']);
+    let close = head.rfind(')')?;
+    let open = matching_back(head.as_bytes(), close)?;
+    head[open + 1..close].split(',').map(str::trim).find_map(|p| {
+        let ty = p.strip_suffix(name)?;
+        ty.ends_with([' ', '*']).then(|| ty.trim_end().to_string())
+    })
+}
+
+fn local_type(text: &str, name: &str) -> Option<(usize, String, String)> {
+    let body = body_start(text);
+    let mut at = body;
+    for line in text[body..].split_inclusive('\n') {
+        if let Some(c) = DECL.captures(line.trim_end()) {
+            let items: Vec<&str> = c[2].split(", ").collect();
+            if let Some(item) = items.iter().find(|it| it.trim_start_matches('*') == name) {
+                let stars = &item[..item.len() - name.len()];
+                let ty =
+                    if stars.is_empty() { c[1].to_string() } else { format!("{} {stars}", &c[1]) };
+                let rest: Vec<&str> =
+                    items.into_iter().filter(|it| it.trim_start_matches('*') != name).collect();
+                let replacement = if rest.is_empty() {
+                    String::new()
+                } else {
+                    format!("    {} {};\n", &c[1], rest.join(", "))
+                };
+                return Some((at, line.to_string(), format!("{ty}\u{0}{replacement}")));
+            }
+        } else if !line.trim().is_empty() {
+            return None;
+        }
+        at += line.len();
+    }
+    None
+}
+
+fn alias_sites(text: &str) -> Vec<(String, String)> {
+    let body = body_start(text);
+    let rest = &text[body..];
+    rest.lines()
+        .filter_map(|l| ALIAS.captures(l).map(|c| (c[1].to_string(), c[2].to_string())))
+        .filter(|(v, a)| {
+            assigned(rest, v) == 1
+                && assigned(rest, a) == 0
+                && param_type(text, a).is_some()
+                && local_type(text, v).is_some()
+        })
+        .collect()
+}
+
+pub fn unalias_moves(text: &str) -> Vec<String> {
+    (0..alias_sites(text).len()).map(|i| format!("unalias@{i}")).collect()
+}
+
+fn normal(ty: &str) -> String {
+    ty.replace(" *", "*").replace(' ', "")
+}
+
+pub fn unalias(text: &str, site: usize) -> String {
+    let Some((var, param)) = alias_sites(text).into_iter().nth(site) else {
+        return text.to_string();
+    };
+    let (Some(pty), Some((decl_at, decl_line, packed))) =
+        (param_type(text, &param), local_type(text, &var))
+    else {
+        return text.to_string();
+    };
+    let (vty, replacement_decl) = packed.split_once('\u{0}').unwrap();
+    let with =
+        if normal(vty) == normal(&pty) { param.clone() } else { format!("(({vty}){param})") };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..decl_at]);
+    out.push_str(replacement_decl);
+    let after = &text[decl_at + decl_line.len()..];
+    let assignment = format!("    {var} = {param};\n");
+    let after = after.replacen(&assignment, "", 1);
+    let word = Regex::new(&format!(r"\b{}\b", regex::escape(&var))).unwrap();
+    out.push_str(&word.replace_all(&after, |_: &Captures| with.clone()));
+    out
+}
+
+pub fn recv_moves(text: &str) -> Vec<String> {
+    (0..RECEIVER.find_iter(text).count()).map(|i| format!("recv@{i}")).collect()
+}
+
+pub fn recv(text: &str, site: usize) -> String {
+    let Some(c) = RECEIVER.captures_iter(text).nth(site) else { return text.to_string() };
+    let whole = c.get(0).unwrap();
+    let arg = if let Some(m) = c.name("field") {
+        format!("(int32_t){}", m.as_str())
+    } else {
+        c.name("deref").or_else(|| c.name("slot")).unwrap().as_str().to_string()
+    };
+    let end = whole.end() - 1;
+    format!("{}{}{}", &text[..end], arg, &text[end..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undef32_drops_the_fake_high_word() {
+        let text = "void f(uint32_t a1)\n{\n    uint32_t v4, v8;\n\n    v8 = ((uint32_t)__undef32() << 32) | (uint32_t)v4;\n    *(uint32_u *)&local_30[4] = __undef32();\n    g(v8);\n}\n";
+        let out = undef32(text);
+        assert!(out.contains("    v8 = v4;\n"));
+        assert!(!out.contains("__undef32"));
+    }
+
+    #[test]
+    fn sign_shift_becomes_a_compare() {
+        let text = "uint32_t f(uint32_t a1)\n{\n    return (uint32_t)(v3 >> 31) ^ 1;\n}\n";
+        assert!(sign_shift(text).contains("return ((int32_t)(v3) >= 0);"));
+        let call = "    v3 = (uint32_t)((uint32_t)g(a2, a3) >> 31) ^ 1;\n";
+        assert_eq!(sign_shift(call), "    v3 = ((int32_t)((uint32_t)g(a2, a3)) >= 0);\n");
+    }
+
+    #[test]
+    fn modulo_replaces_divide_multiply_subtract() {
+        let text = "void f(uint32_t a1)\n{\n    uint32_t v3, v4, v6, v7;\n\n    v7 = v6 / (v3);\n    if (v4 == v6 - (v7) * v3) {\n        g();\n    }\n}\n";
+        let out = modulo(text);
+        assert!(out.contains("if (v4 == v6 % v3) {"));
+        assert!(!out.contains("v7 = v6 /"));
+    }
+
+    #[test]
+    fn for_break_becomes_do_while() {
+        let text = "void f(uint32_t a1, uint32_t a2)\n{\n    uint32_t v1;\n\n    if ((uint32_t)a2 != (uint32_t)a1) {\n        for (;;) {\n            v1 = g(a1, 0);\n            if ((uint32_t)a1 + 72 != (uint32_t)a2) {\n                a1 = a1 + 72;\n            } else {\n                a1 = v1;\n                break;\n            }\n        }\n    }\n    return;\n}\n";
+        let out = for_break(text);
+        assert!(out.contains("        do {\n            v1 = g(a1, 0);\n            a1 = a1 + 72;\n        } while ((uint32_t)a1 != (uint32_t)a2);\n        a1 = v1;\n    }\n"), "{out}");
+    }
+
+    #[test]
+    fn early_returns_the_guard_value() {
+        let text = "uint32_t f(uint32_t a1, uint32_t a3)\n{\n    uint32_t v1;\n\n    if (a3 > 0x3ffffffe) {\n        v1 = 0x8007000e;\n    } else {\n        v1 = g(a1, a3);\n        if (v1 >= 0) {\n            h(a1);\n        }\n    }\n    return v1;\n}\n";
+        assert_eq!(early_moves(text), vec!["early@0"]);
+        let out = early(text, 0);
+        assert!(out.contains("    if (a3 > 0x3ffffffe) {\n        return 0x8007000e;\n    }\n    v1 = g(a1, a3);\n    if (v1 >= 0) {\n        h(a1);\n    }\n    return v1;\n"), "{out}");
+        let chain = "int32_t f(uint32_t a1)\n{\n    int32_t v1;\n\n    if (v1 == -1) {\n        v1 = 0xffffffff;\n    } else if (g(a1) == 0) {\n        h();\n    }\n    return (int32_t)v1;\n}\n";
+        let out = early(chain, 0);
+        assert!(out.contains("    if (v1 == -1) {\n        return (int32_t)(0xffffffff);\n    }\n    if (g(a1) == 0) {\n        h();\n    }\n"), "{out}");
+    }
+
+    #[test]
+    fn unalias_uses_the_parameter() {
+        let text = "void f(struct s_x *a1)\n{\n    struct s_x *v1;\n\n    v1 = a1;\n    v1->f0x8_32 = 0;\n    g(v1);\n}\n";
+        assert_eq!(unalias_moves(text), vec!["unalias@0"]);
+        assert_eq!(
+            unalias(text, 0),
+            "void f(struct s_x *a1)\n{\n\n    a1->f0x8_32 = 0;\n    g(a1);\n}\n"
+        );
+        let mixed = "void f(uint32_t a1)\n{\n    struct s_x *v1;\n    uint32_t v2;\n\n    v1 = a1;\n    v2 = v1->f0x4_32;\n}\n";
+        assert!(unalias(mixed, 0).contains("v2 = ((struct s_x *)a1)->f0x4_32;"));
+        let reassigned = "void f(uint32_t a1)\n{\n    uint32_t v1;\n\n    v1 = a1;\n    a1 = 3;\n    g(v1);\n}\n";
+        assert!(unalias_moves(reassigned).is_empty());
+    }
+
+    #[test]
+    fn recv_passes_the_object() {
+        let text = "    if ((int32_t)((fn_t)*(int32_u *)(v3->f0x0_32 + 504))() /* likely */ != 0) {\n    ((fn_t)*(uint32_u *)(*(uint32_u *)(uint32_t)a1 + 8))();\n";
+        assert_eq!(recv_moves(text), vec!["recv@0", "recv@1"]);
+        assert!(recv(text, 0).contains("(v3->f0x0_32 + 504))((int32_t)v3)"));
+        assert!(recv(text, 1).contains("(uint32_t)a1 + 8))(a1);"));
+    }
+}

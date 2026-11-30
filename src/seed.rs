@@ -930,6 +930,17 @@ fn seed_batch(
                     moves.extend(lower::sign_bit_moves(&best.text));
                 } else if m == "subcmp" {
                     moves.extend(lower::sub_compare_moves(&best.text));
+                } else if m == "early" {
+                    moves.extend(crate::idioms::early_moves(&best.text));
+                } else if m == "unalias" {
+                    moves.extend(crate::idioms::unalias_moves(&best.text));
+                } else if m == "recv" {
+                    moves.extend(crate::idioms::recv_moves(&best.text));
+                } else if m == "idioms" {
+                    moves.extend(["undef32", "sgn", "mod", "forbreak"].map(String::from));
+                    moves.extend(crate::idioms::early_moves(&best.text));
+                    moves.extend(crate::idioms::unalias_moves(&best.text));
+                    moves.extend(crate::idioms::recv_moves(&best.text));
                 } else if m == "order" {
                     if best.percent >= project.seed_site_min {
                         moves.extend(
