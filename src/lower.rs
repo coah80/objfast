@@ -1343,7 +1343,7 @@ fn float_stores(text: &str) -> String {
 }
 
 static CALL_THEN_RETURN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^([ \t]+)((?:fn_\w+|\(\(fn_t\)[^;\n]+\))\(((?:\([\w *]+\))?(a\d+))(?:, [^;\n]*)?\))(?: /\* likely \*/)?;\n[ \t]+return (\([\w *]+\))?(a\d+);").unwrap()
+    Regex::new(r"(?m)^([ \t]+)((?:fn_\w+|\(\(fn_t\)[^;\n]+\))\(((?:\([\w *]+\))?([av]\d+))(?:, [^;\n]*)?\))(?: /\* likely \*/)?;\n[ \t]+return (\([\w *]+\))?([av]\d+);").unwrap()
 });
 
 fn return_call(text: &str) -> String {
@@ -2871,6 +2871,15 @@ mod tests {
         assert_eq!(
             apply(s, &["cut@1".into()]).unwrap(),
             "void fn_82ACDA08(uint32_t a1)\n{\n    ((fn_t)v4)(v2, a2, v4, (uint32_t)lbl_82238E88) /* likely */;\n    fn_82847DC8(a1) /* likely */;\n}\n"
+        );
+    }
+
+    #[test]
+    fn return_call_takes_a_local_the_call_was_given() {
+        let s = "uint32_t fn_824BF5A8(uint32_t a1)\n{\n    if (v7 != NULL) {\n        fn_824BF488(v6);\n        return v6;\n    }\n    return 0;\n}\n";
+        assert_eq!(
+            apply(s, &["return-call".into()]).unwrap(),
+            "uint32_t fn_824BF5A8(uint32_t a1)\n{\n    if (v7 != NULL) {\n        return fn_824BF488(v6);\n    }\n    return 0;\n}\n"
         );
     }
 }
