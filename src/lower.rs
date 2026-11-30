@@ -1137,6 +1137,33 @@ fn wide_args(text: &str) -> String {
     format!("{}{}", &text[..body], NARROW_ARG.replace_all(&text[body..], "$1"))
 }
 
+static FLOAT_STORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^([ \t]+)((?:\w+->\w+|\*\([^;=]+\)|local_\w+(?:\[\d+\])?(?:\.\w+)?)) = (0x[0-9a-f]{8});$").unwrap()
+});
+
+fn float_literal(bits: u32) -> Option<String> {
+    let f = f32::from_bits(bits);
+    if !f.is_normal() || !(1e-6..=1e9).contains(&f.abs()) {
+        return None;
+    }
+    let text = format!("{f:?}");
+    let digits = text.trim_start_matches('-').split('e').next()?.chars().filter(char::is_ascii_digit);
+    let significant = digits.skip_while(|c| *c == '0').count();
+    (significant <= 7).then(|| format!("{text}f"))
+}
+
+fn float_stores(text: &str) -> String {
+    let body = body_start(text);
+    let rest = FLOAT_STORE.replace_all(&text[body..], |c: &Captures| {
+        let bits = u32::from_str_radix(&c[3][2..], 16).ok();
+        match bits.and_then(float_literal) {
+            Some(literal) => format!("{}*(float *)&{} = {literal};", &c[1], &c[2]),
+            None => c[0].to_string(),
+        }
+    });
+    format!("{}{rest}", &text[..body])
+}
+
 static NARROW_PARAM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([(,] ?)(u?int(?:8|16)_t) (a\d+)\b").unwrap());
 
@@ -1810,12 +1837,13 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 32] = [
+const ORDER: [&str; 33] = [
     "shadow-param",
     "entry-params",
     "stack-params",
     "wide-args",
     "widen-params",
+    "float-stores",
     "copy-struct",
     "counted",
     "counted-u",
@@ -1876,6 +1904,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "entry-params" => entry_params(&text),
             "wide-args" => wide_args(&text),
             "widen-params" => widen_params(&text),
+            "float-stores" => float_stores(&text),
             "copy-struct" => crate::loops::copy_structs(&text),
             "counted" => crate::loops::counted(&text, false),
             "counted-u" => crate::loops::counted(&text, true),
@@ -1956,7 +1985,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Err(_) => bail!("bad type site {other:?}"),
             },
             other => bail!(
-                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME)"
+                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME)"
             ),
         };
     }
@@ -1990,6 +2019,14 @@ mod tests {
         assert_eq!(
             lower("    x = ((((uint64_t)v31 << 32) | v31) & 8) | y;\n"),
             "    x = ((v31 & 0x8)) | y;\n"
+        );
+    }
+
+    #[test]
+    fn float_bit_stores_become_float_literals() {
+        assert_eq!(
+            float_stores("void f(void *a1)\n{\n    v1->f0x20_32 = 0x3e4ccccd;\n    local_10 = 0x3f800000;\n    *(uint32_u *)(v2 + 4) = 0xbf000000;\n    v1->f0x24_32 = 0x80045001;\n    v3 = 0x3f800000;\n}\n"),
+            "void f(void *a1)\n{\n    *(float *)&v1->f0x20_32 = 0.2f;\n    *(float *)&local_10 = 1.0f;\n    *(float *)&*(uint32_u *)(v2 + 4) = -0.5f;\n    v1->f0x24_32 = 0x80045001;\n    v3 = 0x3f800000;\n}\n"
         );
     }
 
