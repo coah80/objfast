@@ -938,9 +938,12 @@ fn seed_batch(
                     moves.extend(lower::nested_call_moves(&best.text));
                 } else if m == "vre" {
                     moves.extend(crate::idioms::reread_moves(&best.text));
+                } else if m == "sret" {
+                    moves.extend(crate::idioms::struct_out_moves(&best.text));
                 } else if m == "recv" {
                     moves.extend(crate::idioms::recv_moves(&best.text));
                     moves.extend(crate::idioms::reread_moves(&best.text));
+                    moves.extend(crate::idioms::struct_out_moves(&best.text));
                     moves.extend(lower::nested_call_moves(&best.text));
                 } else if m == "idioms" {
                     moves.extend(["undef32", "sgn", "mod", "forbreak"].map(String::from));

@@ -416,6 +416,46 @@ pub fn reread(text: &str, site: usize) -> String {
     out
 }
 
+static STRUCT_OUT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^([ \t]+)(fn_[0-9A-F]{8}\(\(uint32_t\)&(\w+)\.f([0-9a-f]+), [^;\n]*\))((?: /\* likely \*/)?;)\n")
+        .unwrap()
+});
+
+pub fn struct_out_moves(text: &str) -> Vec<String> {
+    let body = body_start(text);
+    (0..STRUCT_OUT.find_iter(&text[body..]).count()).map(|i| format!("sret@{i}")).collect()
+}
+
+pub fn struct_out(text: &str, site: usize) -> String {
+    let body = body_start(text);
+    let Some(c) = STRUCT_OUT.captures_iter(&text[body..]).nth(site) else {
+        return text.to_string();
+    };
+    let whole = c.get(0).unwrap();
+    let (at, end) = (body + whole.start(), body + whole.end());
+    let (local, field) = (c[3].to_string(), c[4].to_string());
+    let Ok(high) = u32::from_str_radix(&field, 16) else { return text.to_string() };
+    let Some(low) = high.checked_sub(8) else { return text.to_string() };
+    let name = (1..).map(|i| format!("pv{i}")).find(|n| mentions(text, n) == 0).unwrap();
+    let first = Regex::new(&format!(r"\b{}\.f{}\b", regex::escape(&local), field)).unwrap();
+    let rotated =
+        Regex::new(&format!(r"rol64\(\(u?int32_t\){}\.f{:x}, 32\)", regex::escape(&local), low))
+            .unwrap();
+    let second = Regex::new(&format!(r"\b{}\.f{:x}\b", regex::escape(&local), low)).unwrap();
+    let rest = first.replace_all(&text[end..], format!("{name}->f0"));
+    let rest = rotated.replace_all(&rest, format!("rol64((uint64_t){name}->f8, 32)"));
+    let rest = second.replace_all(&rest, format!("{name}->f8"));
+    format!(
+        "{}    struct {{ uint64_t f0; uint32_t f8; }} *{name};\n{}{}{name} = (void *){}{}\n{}",
+        &text[..body],
+        &text[body..at],
+        &c[1],
+        &c[2],
+        &c[5],
+        rest
+    )
+}
+
 pub fn recv_moves(text: &str) -> Vec<String> {
     (0..RECEIVER.find_iter(text).count()).map(|i| format!("recv@{i}")).collect()
 }
@@ -498,6 +538,20 @@ mod tests {
         assert_eq!(reread_moves(text), vec!["vre@0"]);
         let out = reread(text, 0);
         assert!(out.contains("        if ((v1->f0x44_32) != 0) {\n            ((fn_t)*(uint32_u *)(*(uint32_u *)(v1->f0x44_32) + 16))((void *)v1->f0x44_32, a2);\n"), "{out}");
+    }
+
+    #[test]
+    fn sret_reads_through_the_returned_pointer() {
+        let text = "void f(uint32_t a1)\n{\n    uint32_t local_40;\n\n    if (a1 != 1) {\n        fn_82AC08A0((uint32_t)&local_38.f38, (uint32_t)&local_40);\n        fn_82AC0488((uint32_t)a1, local_38.f38, rol64((int32_t)local_38.f30, 32));\n    }\n}\n";
+        assert_eq!(struct_out_moves(text), vec!["sret@0"]);
+        let out = struct_out(text, 0);
+        assert!(
+            out.contains(
+                "{\n    struct { uint64_t f0; uint32_t f8; } *pv1;\n    uint32_t local_40;"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("        pv1 = (void *)fn_82AC08A0((uint32_t)&local_38.f38, (uint32_t)&local_40);\n        fn_82AC0488((uint32_t)a1, pv1->f0, rol64((uint64_t)pv1->f8, 32));\n"), "{out}");
     }
 
     #[test]
