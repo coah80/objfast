@@ -918,6 +918,8 @@ fn seed_batch(
                             lower::sites(&best.text).into_iter().take(project.seed_site_limit),
                         );
                     }
+                } else if m == "remat" {
+                    moves.extend(lower::remat_moves(&best.text));
                 } else if m == "order" {
                     if best.percent >= project.seed_site_min {
                         moves.extend(

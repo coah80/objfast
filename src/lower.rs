@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
-use regex::{Captures, Regex};
+use regex::{Captures, NoExpand, Regex};
 
 static FLOAT_TO_INT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -624,11 +624,74 @@ fn inline_name(text: &str, name: &str) -> String {
     out
 }
 
+static COPY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([ \t]+)(v\d+) = ([^;=]+);[ \t]*\n?$").unwrap());
+
+fn remat_sites(lines: &[&str], first: usize) -> Vec<(usize, usize)> {
+    let set = |line: &str| ASSIGNED.captures(line).map(|c| c[1].to_string());
+    let mut out = Vec::new();
+    for copy in first..lines.len() {
+        let Some(c) = COPY.captures(lines[copy]) else { continue };
+        let (name, expr) = (&c[2], c[3].trim());
+        if !inlinable(expr) || mentions(expr, name) || !expr.contains(['>', '*', '[']) {
+            continue;
+        }
+        let inputs: Vec<&str> = WORD.find_iter(expr).map(|m| m.as_str()).collect();
+        for user in copy + 1..lines.len().min(copy + 1 + MOVE_DISTANCE) {
+            let line = lines[user];
+            if !is_simple(line) || indent(line) != indent(lines[copy]) {
+                break;
+            }
+            if !mentions(line, name) {
+                continue;
+            }
+            let target = set(line);
+            let crossed = &lines[copy..user];
+            let clear = target.as_deref() != Some(name)
+                && !target.as_deref().is_some_and(|t| inputs.contains(&t))
+                && crossed.iter().all(|l| {
+                    !target.as_deref().is_some_and(|t| mentions(l, t))
+                        && !set(l).is_some_and(|s| s != name && mentions(line, &s))
+                        && !set(l).is_some_and(|s| s != name && inputs.contains(&s.as_str()))
+                });
+            if clear {
+                out.push((copy, user));
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn remat(text: &str, copy: usize, user: usize) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+    if copy >= user || user >= lines.len() {
+        return text.to_string();
+    }
+    let Some(c) = COPY.captures(&lines[copy]) else { return text.to_string() };
+    let (name, expr) = (c[2].to_string(), c[3].trim().to_string());
+    let plain = expr.chars().all(|ch| ch.is_ascii_alphanumeric() || "_->.[]".contains(ch));
+    let value = if plain { expr } else { format!("({expr})") };
+    let rewritten = Regex::new(&format!(r"\b{name}\b"))
+        .unwrap()
+        .replace_all(&lines[user], NoExpand(&value))
+        .into_owned();
+    lines.remove(user);
+    lines.insert(copy, rewritten);
+    lines.concat()
+}
+
+pub fn remat_moves(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let first = text[..body_start(text)].split_inclusive('\n').count();
+    remat_sites(&lines, first).into_iter().map(|(a, b)| format!("remat@{a}:{b}")).collect()
+}
+
 pub fn order_sites(text: &str) -> Vec<String> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let first = text[..body_start(text)].split_inclusive('\n').count();
-    let mut out: Vec<String> =
-        inline_candidates(text).into_iter().map(|n| format!("inline@{n}")).collect();
+    let mut out = remat_moves(text);
+    out.extend(inline_candidates(text).into_iter().map(|n| format!("inline@{n}")));
     let mut run: Vec<usize> = Vec::new();
     let mut flush = |run: &mut Vec<usize>| {
         for &a in run.iter() {
@@ -2042,6 +2105,13 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Err(_) => bail!("bad compare site {other:?}"),
             },
             other if other.starts_with("inline@") => inline_name(&text, &other[7..]),
+            other if other.starts_with("remat@") => match other[6..].split_once(':') {
+                Some((copy, user)) => match (copy.parse(), user.parse()) {
+                    (Ok(copy), Ok(user)) => remat(&text, copy, user),
+                    _ => bail!("bad remat site {other:?}"),
+                },
+                None => bail!("bad remat site {other:?}"),
+            },
             "reverse-locals" => reverse_locals(&text),
             other if other.starts_with("swap@") => match other[5..].parse() {
                 Ok(site) => swap(&text, site),
@@ -2068,7 +2138,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Err(_) => bail!("bad type site {other:?}"),
             },
             other => bail!(
-                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, plain-params, return-call, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME)"
+                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, plain-params, return-call, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME, remat@A:B)"
             ),
         };
     }
@@ -2620,5 +2690,22 @@ mod tests {
         assert_eq!(both, "uint32_t a; int32_u b; float c; float_u d; uint64_tx e;");
         let signed = apply(s, &["narrow".into(), "signed".into()]).unwrap();
         assert_eq!(signed, "int32_t a; int32_u b; double c; double_u d; uint64_tx e;");
+    }
+
+    #[test]
+    fn remat_reloads_a_field_ahead_of_its_copy() {
+        let s = "void fn_1(struct s *a1)\n{\n    uint32_t v2, v3;\n\n    v1 = a1;\n    v2 = v1->f0x4_32;\n    v3 = (int32_t)(v1->f0x8_32 - v2) >> 2;\n    fn_2(v2, v3);\n}\n";
+        let sites = order_sites(s);
+        assert_eq!(sites.first().map(String::as_str), Some("remat@5:6"));
+        assert_eq!(
+            apply(s, &["remat@5:6".into()]).unwrap(),
+            "void fn_1(struct s *a1)\n{\n    uint32_t v2, v3;\n\n    v1 = a1;\n    v3 = (int32_t)(v1->f0x8_32 - v1->f0x4_32) >> 2;\n    v2 = v1->f0x4_32;\n    fn_2(v2, v3);\n}\n"
+        );
+    }
+
+    #[test]
+    fn remat_refuses_to_cross_a_write_to_its_inputs() {
+        let t = "void fn_1(struct s *a1)\n{\n    uint32_t v1, v2;\n\n    v2 = a1->f0x4_32;\n    a1 = fn_3();\n    v1 = v2 + 1;\n}\n";
+        assert!(order_sites(t).iter().all(|m| !m.starts_with("remat@")));
     }
 }
