@@ -20,7 +20,7 @@ const USAGE: &str = "usage:
   objfast ctx FN
   objfast next [--claim AGENT] [--count N] [--min-size N] [--max-size N]
   objfast giveup FN [NOTE...]
-  objfast verify-carve TARGET.obj CARVED_DIR [--names NAMES.tsv]";
+  objfast verify-carve TARGET.obj CARVED_DIR [--names NAMES.tsv]\n  objfast apply SRC.c [MOVE...]";
 
 pub fn emit(text: &str) {
     let mut out = std::io::stdout().lock();
@@ -125,6 +125,15 @@ fn run(args: &[String]) -> anyhow::Result<i32> {
             Ok(0)
         }
         "check" | "report" | "ctx" | "next" | "giveup" | "seed" => project::main(args),
+        "apply" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("{USAGE}");
+                return Ok(2);
+            };
+            let text = std::fs::read_to_string(path)?;
+            print!("{}", lower::apply(&text, &args[2..])?);
+            Ok(0)
+        }
         "verify-carve" => {
             let Some(CarveArgs { paths: [big, dir], names, .. }) = carve_args(&args[1..])? else {
                 eprintln!("{USAGE}");
