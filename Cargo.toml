@@ -1,0 +1,13 @@
+[package]
+name = "objfast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+objdiff-core = { path = "../objdiff-core", features = ["all"] }
+serde_json = "1.0"
+object = { version = "0.39.1", default-features = false, features = ["read_core", "coff", "std"] }

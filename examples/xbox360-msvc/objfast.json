@@ -1,0 +1,9 @@
+{
+  "compile": ["tools/wibo", "compilers/xdk/bin/win32/cl.exe", "/nologo", "/c", "{flags}", "/Iinclude", "/Fo{obj}", "{src}"],
+  "flags": ["/O2"],
+  "env": { "TMP": "{tmp}", "TEMP": "{tmp}" },
+  "targets": "build/fn",
+  "seeds": "build/fast-decomp",
+  "symbols": "config/symbols.txt",
+  "seed_header": "seed.h"
+}
