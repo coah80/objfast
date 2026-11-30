@@ -855,6 +855,7 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend((0..arms(text).len()).map(|i| format!("arm@{i}")));
     out.extend(hoist_sites(text, true).into_iter().map(|i| format!("hoist@{i}")));
     out.extend(hoist_sites(text, false).into_iter().map(|i| format!("hoistelse@{i}")));
+    out.extend((0..lift_sites(text).len()).map(|i| format!("lift@{i}")));
     out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
     out.extend((0..likely_calls(text).len()).map(|i| format!("cut@{i}")));
     out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
@@ -1558,6 +1559,44 @@ fn hoistable(lines: &[&str], (head, middle, end): (usize, usize, usize), from_th
     })
 }
 
+static CONST_INIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[ \t]*(\w+) = (?:\(\w+\))?(?:0x[0-9a-fA-F]+|-?\d+)[uUlL]*;$").unwrap()
+});
+
+fn lift_sites(text: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(c) = BRANCH.captures(line) else { continue };
+        if c[2].starts_with('}') {
+            continue;
+        }
+        let cond = &c[3];
+        for (j, next) in lines.iter().enumerate().skip(i + 1) {
+            let Some(init) = CONST_INIT.captures(next) else { break };
+            let name = Regex::new(&format!(r"\b{}\b", regex::escape(&init[1]))).unwrap();
+            if !name.is_match(cond) {
+                out.push((i, j));
+            }
+        }
+    }
+    out
+}
+
+pub fn lift_moves(text: &str) -> Vec<String> {
+    (0..lift_sites(text).len()).map(|i| format!("lift@{i}")).collect()
+}
+
+fn lift(text: &str, site: usize) -> String {
+    let Some(&(head, moved)) = lift_sites(text).get(site) else { return text.to_string() };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let Some(c) = BRANCH.captures(lines[head]) else { return text.to_string() };
+    let mut out: Vec<String> = lines[..head].iter().map(|l| l.to_string()).collect();
+    out.push(format!("{}{}", &c[1], lines[moved].trim_start()));
+    out.extend((head..lines.len()).filter(|&j| j != moved).map(|j| lines[j].to_string()));
+    out.join("\n")
+}
+
 fn hoist_sites(text: &str, from_then: bool) -> Vec<usize> {
     let lines: Vec<&str> = text.split('\n').collect();
     arms(text)
@@ -2214,6 +2253,10 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Ok(site) => preload(&text, site, false),
                 Err(_) => bail!("bad preload site {other:?}"),
             },
+            other if other.starts_with("lift@") => match other[5..].parse() {
+                Ok(i) => lift(&text, i),
+                Err(_) => bail!("bad lift site {other:?}"),
+            },
             other if other.starts_with("hoistelse@") => match other[10..].parse() {
                 Ok(site) => hoist(&text, site, false),
                 Err(_) => bail!("bad hoist site {other:?}"),
@@ -2560,6 +2603,16 @@ mod tests {
             apply(text, &["pre-args".to_string()])
                 .unwrap()
                 .contains("v3 = fn_8258FBE8(v4, (uint32_t)a3);")
+        );
+    }
+
+    #[test]
+    fn lift_takes_a_leading_init_out_of_its_guard() {
+        let text = "void f(int *a1)\n{\n    int v2, v3;\n\n    if (a1[3] > 0) {\n        v2 = 0;\n        v3 = 0;\n        do {\n            v3 = v3 + 1;\n        } while (v3 < a1[3]);\n    }\n}\n";
+        assert_eq!(lift_sites(text), vec![(4, 5), (4, 6)]);
+        assert_eq!(
+            apply(text, &["lift@1".to_string()]).unwrap(),
+            "void f(int *a1)\n{\n    int v2, v3;\n\n    v3 = 0;\n    if (a1[3] > 0) {\n        v2 = 0;\n        do {\n            v3 = v3 + 1;\n        } while (v3 < a1[3]);\n    }\n}\n"
         );
     }
 
