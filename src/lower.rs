@@ -16,13 +16,17 @@ static ZERO_DIVISOR_TRAP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)^[ \t]*if \(([A-Za-z_]\w*)\) __trap\("other"\);[ \t]*\n"#).unwrap()
 });
 
+const TERM: &str = r"(?:\(\w+\))?\w+";
 const COND: &str = r"[^()]*(?:\([^()]*(?:\([^()]*\)[^()]*)*\)[^()]*)*";
 
-static CARRY_MASK_AND: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"\(~(\w+) \+ (\w+) \+ \(({COND})\)\) & ")).unwrap());
-static AND_CARRY_MASK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r" & \(~(\w+) \+ (\w+) \+ \(({COND})\)\)")).unwrap());
-static CARRY_MASK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"~(\w+) \+ (\w+) \+ ").unwrap());
+static CARRY_MASK_AND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"\(~({TERM}) \+ ({TERM}) \+ \(({COND})\)\) & ")).unwrap()
+});
+static AND_CARRY_MASK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r" & \(~({TERM}) \+ ({TERM}) \+ \(({COND})\)\)")).unwrap()
+});
+static CARRY_MASK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"~({TERM}) \+ ({TERM}) \+ ")).unwrap());
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
 
@@ -1094,6 +1098,114 @@ fn swap_arms(text: &str, site: usize) -> String {
     out.join("\n")
 }
 
+static TEMP_SET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([ \t]+)(v\d+) = (.+);$").unwrap());
+static TEMP_STORE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([ \t]+)(.+) = (v\d+);$").unwrap());
+static STORE_PLACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"local_([0-9a-f]+)(?:\.f([0-9a-f]+))?\b|->f0x([0-9a-f]+)_").unwrap()
+});
+
+fn store_place(target: &str) -> Option<i64> {
+    let c = STORE_PLACE.captures(target)?;
+    let hex = |m: Option<regex::Match>| m.and_then(|m| i64::from_str_radix(m.as_str(), 16).ok());
+    match (hex(c.get(1)), hex(c.get(2)), hex(c.get(3))) {
+        (_, _, Some(field)) => Some(field),
+        (_, Some(depth), _) | (Some(depth), None, _) => Some(-depth),
+        _ => None,
+    }
+}
+
+fn arm_assignments<'a>(lines: &[&'a str]) -> Option<Vec<(&'a str, &'a str, &'a str)>> {
+    lines
+        .iter()
+        .map(|l| {
+            TEMP_SET.captures(l).map(|c| {
+                (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str(), c.get(3).unwrap().as_str())
+            })
+        })
+        .collect()
+}
+
+fn sink_site(text: &str, sorted: bool) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (head, middle, end) in arms(text) {
+        let (Some(then), Some(other)) =
+            (arm_assignments(&lines[head + 1..middle]), arm_assignments(&lines[middle + 1..end]))
+        else {
+            continue;
+        };
+        if then.len() < 2 || then.len() != other.len() {
+            continue;
+        }
+        let temps: BTreeSet<&str> = then.iter().map(|t| t.1).collect();
+        if temps.len() != then.len() || other.iter().map(|t| t.1).collect::<BTreeSet<_>>() != temps
+        {
+            continue;
+        }
+        let mut stores = Vec::new();
+        for line in &lines[end + 1..] {
+            let Some(c) = TEMP_STORE.captures(line) else { break };
+            let temp = c.get(3).unwrap().as_str();
+            if !temps.contains(temp) || stores.iter().any(|(_, t)| *t == temp) {
+                break;
+            }
+            stores.push((c.get(2).unwrap().as_str(), temp));
+            if stores.len() == temps.len() {
+                break;
+            }
+        }
+        if stores.len() != temps.len() {
+            continue;
+        }
+        let word = |t: &str| Regex::new(&format!(r"\b{t}\b")).unwrap();
+        let clean = temps.iter().all(|t| {
+            let w = word(t);
+            w.find_iter(text).count() == 4
+                && then.iter().chain(&other).all(|a| !w.is_match(a.2))
+                && stores.iter().all(|s| !w.is_match(s.0))
+        });
+        if !clean {
+            continue;
+        }
+        if sorted {
+            if stores.iter().any(|s| store_place(s.0).is_none()) {
+                continue;
+            }
+            stores.sort_by_key(|s| store_place(s.0));
+        }
+        let arm = |list: &[(&str, &str, &str)]| -> Vec<String> {
+            let indent = list[0].0;
+            stores
+                .iter()
+                .map(|(target, temp)| {
+                    let expr = list.iter().find(|a| a.1 == *temp).unwrap().2;
+                    format!("{indent}{target} = {expr};")
+                })
+                .collect()
+        };
+        let mut out: Vec<String> = lines[..=head].iter().map(|l| l.to_string()).collect();
+        out.extend(arm(&then));
+        out.push(lines[middle].to_string());
+        out.extend(arm(&other));
+        out.push(lines[end].to_string());
+        out.extend(lines[end + 1 + stores.len()..].iter().map(|l| l.to_string()));
+        return Some(out.join("\n"));
+    }
+    None
+}
+
+fn arm_stores(text: &str, sorted: bool) -> String {
+    let mut text = text.to_string();
+    for _ in 0..16 {
+        match sink_site(&text, sorted) {
+            Some(next) => text = next,
+            None => break,
+        }
+    }
+    text
+}
+
 static LOCAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?m)^[ \t]+(u?int(?:8|16|32|64)_t|float|double) local_([0-9a-f]+)(?:\[(\d+)\])?;\n",
@@ -1255,7 +1367,7 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 19] = [
+const ORDER: [&str; 21] = [
     "shadow-param",
     "stack-params",
     "wide-args",
@@ -1270,6 +1382,8 @@ const ORDER: [&str; 19] = [
     "noarg-param",
     "merge-locals",
     "merge-all-locals",
+    "arm-stores",
+    "arm-stores-keep",
     "drop-unused",
     "reverse-locals",
     "trim-args",
@@ -1295,6 +1409,8 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "drop-unused" => drop_unused(&text),
             "merge-locals" => merge_locals(&text, false),
             "merge-all-locals" => merge_locals(&text, true),
+            "arm-stores" => arm_stores(&text, true),
+            "arm-stores-keep" => arm_stores(&text, false),
             "trim-args" => trim_args(&text),
             "void-ret" => void_result(&text),
             "shadow-param" => shadow_param(&text),
@@ -1456,6 +1572,16 @@ mod tests {
         );
         let known = "uint32_t f(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9)\n{\n    uint32_t stack_arg_1; // in the caller's frame: entry sp + 84\n\n    return stack_arg_1;\n}\n";
         assert!(stack_params(known).ends_with("uint32_t a9)\n{\n\n    return a9;\n}\n"));
+    }
+
+    #[test]
+    fn arm_stores_sink_into_both_arms() {
+        let text = "int f(struct s *a4)\n{\n    uint32_t v2, v5;\n    struct { uint32_t f20; uint32_t fc; } local_20;\n\n    if (a4 != NULL) {\n        v2 = a4->f0x14_32;\n        v5 = a4->f0x0_32;\n    } else {\n        v2 = g_b;\n        v5 = g_a;\n    }\n    local_20.fc = v2;\n    local_20.f20 = v5;\n    return g(&local_20.f20);\n}\n";
+        let out = arm_stores(text, true);
+        assert!(out.contains("    if (a4 != NULL) {\n        local_20.f20 = a4->f0x0_32;\n        local_20.fc = a4->f0x14_32;\n    } else {\n        local_20.f20 = g_a;\n        local_20.fc = g_b;\n    }\n    return g("), "{out}");
+        assert!(arm_stores(text, false).contains(
+            "        local_20.fc = a4->f0x14_32;\n        local_20.f20 = a4->f0x0_32;\n"
+        ));
     }
 
     #[test]
@@ -1636,6 +1762,9 @@ mod tests {
         assert_eq!(lower(s), "x = (-1 + (a1 > 4)) | 1;");
         let s = "x = ~v3 + v4 + 1;";
         assert_eq!(lower(s), s);
+        let s =
+            "f(2, (~(uint32_t)v2 + (uint32_t)v2 + (v2->f0x18_32 == 0)) & ((uint32_t)v2 + 24), 0);";
+        assert_eq!(lower(s), "f(2, ((v2->f0x18_32 == 0) ? 0 : ((uint32_t)v2 + 24)), 0);");
     }
 
     #[test]
