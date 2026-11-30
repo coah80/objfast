@@ -75,11 +75,14 @@ pub fn diff(
     options: &Options,
 ) -> Result<Outcome> {
     let config = config();
-    let target_obj = read::read(target, &config, DiffSide::Target)
-        .with_context(|| format!("reading {}", target.display()))?;
-    let mut base_obj = read::read(base, &config, DiffSide::Base)
-        .with_context(|| format!("reading {}", base.display()))?;
     let base_name = base_symbol.unwrap_or(symbol);
+    let linked = |path: &Path, name: &str, side: DiffSide| -> Result<Object> {
+        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let data = crate::link::link_local(&data, name);
+        read::parse(&data, &config, side).with_context(|| format!("reading {}", path.display()))
+    };
+    let target_obj = linked(target, symbol, DiffSide::Target)?;
+    let mut base_obj = linked(base, base_name, DiffSide::Base)?;
     let target_index =
         target_obj.symbol_by_name(symbol).ok_or_else(|| anyhow!("{symbol} not in target"))?;
     let base_index = base_obj

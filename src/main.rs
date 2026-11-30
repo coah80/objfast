@@ -2,6 +2,7 @@ use std::io::Write as _;
 
 mod carve;
 mod diff;
+mod link;
 mod loops;
 mod lower;
 mod manifest;
