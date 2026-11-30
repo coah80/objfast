@@ -77,6 +77,28 @@ struct Translator {
     header: Option<String>,
     prototypes: HashMap<String, String>,
     thunks: HashMap<String, Vec<String>>,
+    strings: HashMap<String, Vec<u64>>,
+}
+
+fn load_strings(seeds: &Path) -> HashMap<String, Vec<u64>> {
+    let mut out: HashMap<String, Vec<u64>> = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(seeds.join("strings.tsv")) else { return out };
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+    let (Some(address), Some(literal)) =
+        (header.iter().position(|h| *h == "address"), header.iter().position(|h| *h == "text"))
+    else {
+        return out;
+    };
+    for line in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if let (Some(a), Some(t)) = (fields.get(address), fields.get(literal))
+            && let Ok(a) = u64::from_str_radix(a.trim_start_matches("0x"), 16)
+        {
+            out.entry(t.to_string()).or_default().push(a);
+        }
+    }
+    out
 }
 
 fn references(obj: &Path) -> HashSet<String> {
@@ -246,6 +268,26 @@ impl Translator {
         Some((text, Reference::Data(symbol.to_string())))
     }
 
+    fn string_label(&self, literal: &str, refs: &HashSet<String>) -> Option<(String, String)> {
+        let mut found: Option<(String, u64)> = None;
+        for &address in self.strings.get(literal)? {
+            let Some((base, symbol)) = self.containing(address) else { continue };
+            if !symbol.starts_with("lbl_") || !refs.contains(symbol) {
+                continue;
+            }
+            match &found {
+                Some((s, off)) if (s.as_str(), *off) != (symbol, address - base) => return None,
+                _ => found = Some((symbol.to_string(), address - base)),
+            }
+        }
+        let (symbol, offset) = found?;
+        let text = match offset {
+            0 => format!("(char *){symbol}"),
+            offset => format!("(char *)({symbol} + {offset:#x})"),
+        };
+        Some((text, symbol))
+    }
+
     fn callee<'a>(&'a self, target: &'a str, refs: &HashSet<String>) -> &'a str {
         if refs.is_empty() || refs.contains(target) {
             return target;
@@ -285,7 +327,13 @@ impl Translator {
                     i += if bytes[i] == b'\\' { 2 } else { 1 };
                 }
                 i = (i + 1).min(bytes.len());
-                out.push_str(&source[start..i]);
+                match self.string_label(&source[start..i], refs).filter(|_| c == b'"') {
+                    Some((text, symbol)) => {
+                        bases.insert(symbol);
+                        out.push_str(&text);
+                    }
+                    None => out.push_str(&source[start..i]),
+                }
             } else if c.is_ascii_alphabetic() || c == b'_' {
                 let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -479,6 +527,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         header: project.seed_header.clone(),
         prototypes,
         thunks: load_thunks(project, &entries),
+        strings: load_strings(&seeds.dir),
     };
     std::fs::create_dir_all(&project.seed_work)?;
     for (dir, _) in &project.variants {

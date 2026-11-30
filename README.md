@@ -155,9 +155,10 @@ A move is one rewrite of a function's text. `seed` adds one move at a time to th
 | `noarg-param` | An argument the callee does not read becomes the caller's own parameter at that position |
 | `trim-args` | Trailing arguments that only pass registers through are dropped |
 | `shadow-param` | A local that fast-decomp made for a parameter's home slot becomes the parameter, so `&param` lands in the home slot |
+| `wide-args` | `int8_t` and `int16_t` casts on call arguments are dropped, so the caller passes the full register |
 | `drop-unused` | Unused local arrays are removed |
 | `reverse-locals` | Local arrays are declared in reverse order, which changes their stack offsets |
-| `sites` | Per-place moves: `cmp@N` flips one constant compare, `swap@N` swaps the operands of one `+ * & \| ^ == !=`, `sign@NAME` changes one variable's signedness, `flip@N` changes one type |
+| `sites` | Per-place moves: `cmp@N` flips one constant compare, `swap@N` swaps the operands of one `+ * & \| ^ == !=`, `scmp@N` and `ucmp@N` cast both sides of one compare to signed or unsigned, `nz@N` turns one `x != 0` into `x > 0` and `x == 0` into `x <= 0`, or back, `sign@NAME` changes one variable's signedness, `flip@N` changes one type, `nar@N` narrows one 64-bit integer type to 32 bits |
 | `order` | Per-statement moves: `move@A:B` moves the simple statement on line A to line B (within 4 lines), `inline@NAME` replaces a temporary assigned once with its expression |
 
 The order of independent statements changes which registers MSVC picks, so `order` matches functions whose only difference is register choice. Every kept file still has to compile to the exact bytes, so a move can't make a wrong match.
@@ -204,5 +205,6 @@ Run the command from inside the project, or create `objfast.json` at its root.
 
 - `carve` reads COFF only. For ELF projects, make per-function targets with another tool and write the manifest yourself.
 - `seed` translates fast-decomp's C: function and global names, the header, and idioms that are plain C on the target. A float-to-integer conversion that fast-decomp spells out with a NaN check becomes a cast, a compiler-inserted trap on a zero divisor becomes a plain division, a carry mask becomes a `?:`, `rol32(clz32(x - k), 27) & 1` becomes `k == x`, and a word doubled into 64 bits for a rotate-and-mask becomes a 32-bit mask.
+- A string literal whose address falls inside a data symbol the target object references becomes that symbol (`(char *)lbl_X`), since the original code named the symbol and the compiler won't merge a literal into it. It needs `strings.tsv` from the fast-decomp export next to the seeds.
 - Making the rest compile with your compiler is the `seed_header`'s job: define fast-decomp's helpers (`rol32`, `as_u32`, `f64_fma`...) with your compiler's intrinsics so each one compiles to the instruction it came from. Functions that use 128-bit vector types or unresolved arguments do not compile.
 - Claims are files. Every agent must share the same project directory.

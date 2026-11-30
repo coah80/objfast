@@ -315,6 +315,17 @@ fn flip_type(text: &str, site: usize) -> String {
         .into_owned()
 }
 
+fn narrow_type(text: &str, site: usize) -> String {
+    let mut n = 0;
+    WIDE_INT
+        .replace_all(text, |c: &Captures| {
+            let here = n == site;
+            n += 1;
+            if here { format!("{}int32_{}", &c[1], &c[2]) } else { c[0].to_string() }
+        })
+        .into_owned()
+}
+
 static SHADOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*\w+ (shadow_\d+); // in the caller's frame: entry sp \+ \d+\n").unwrap()
 });
@@ -460,6 +471,9 @@ pub fn sites(text: &str) -> Vec<String> {
     let mut out: Vec<String> =
         (0..COMPARE_CONSTANT.find_iter(text).count()).map(|i| format!("cmp@{i}")).collect();
     out.extend((0..swaps(text).len()).map(|i| format!("swap@{i}")));
+    let compares = compares(text).len();
+    out.extend((0..compares).flat_map(|i| [format!("scmp@{i}"), format!("ucmp@{i}")]));
+    out.extend((0..zero_tests(text).len()).map(|i| format!("nz@{i}")));
     let mut names = BTreeSet::new();
     for c in FIELD.captures_iter(text) {
         names.insert(c[1].to_string());
@@ -479,6 +493,13 @@ pub fn sites(text: &str) -> Vec<String> {
             .enumerate()
             .filter(|(_, m)| m.start() >= signature)
             .map(|(i, _)| format!("flip@{i}")),
+    );
+    out.extend(
+        WIDE_INT
+            .find_iter(text)
+            .enumerate()
+            .filter(|(_, m)| m.start() >= signature)
+            .map(|(i, _)| format!("nar@{i}")),
     );
     out
 }
@@ -790,54 +811,116 @@ fn binary_at(bytes: &[u8], op_start: usize, op_end: usize) -> bool {
     op_start > 0 && bytes[op_start - 1] == b' ' && bytes.get(op_end) == Some(&b' ')
 }
 
-fn swaps(text: &str) -> Vec<(usize, usize, usize, usize)> {
+fn operands(
+    text: &str,
+    start: usize,
+    p: usize,
+    len: usize,
+) -> Option<(usize, usize, usize, usize)> {
     let bytes = text.as_bytes();
-    let mut out = Vec::new();
+    if bytes[p - 1] != b' ' || bytes.get(p + len) != Some(&b' ') {
+        return None;
+    }
+    let own = precedence(&text[p..p + len]).unwrap_or(0);
+    let mut left = scan_left(bytes, p - 1, text)?;
+    let before = loop {
+        match operator_before(text, left) {
+            Some((prec, at)) if prec > own && prec >= 10 && binary_at(bytes, at, at + 1) => {
+                match scan_left(bytes, at - 1, text) {
+                    Some(next) => left = next,
+                    None => break None,
+                }
+            }
+            other => break other.map(|(prec, _)| prec),
+        }
+    };
+    let mut right = scan_right(bytes, p + len + 1, text)?;
+    let after = loop {
+        match operator_after(text, right) {
+            Some((prec, end)) if prec > own && prec >= 10 && binary_at(bytes, end - 1, end) => {
+                match scan_right(bytes, end + 1, text) {
+                    Some(next) => right = next,
+                    None => break None,
+                }
+            }
+            other => break other.map(|(prec, _)| prec),
+        }
+    };
+    (left >= start && before.is_some_and(|b| b < own) && after.is_some_and(|a| a <= own))
+        .then_some((left, p - 1, p + len + 1, right))
+}
+
+fn binary_sites(text: &str, two: &[&[u8]], one: &[u8]) -> Vec<(usize, usize, usize, usize)> {
+    let bytes = text.as_bytes();
     let start = body_start(text);
+    let mut out = Vec::new();
     for p in start + 1..bytes.len().saturating_sub(2) {
-        let len = if matches!(&bytes[p..p + 2], b"==" | b"!=") {
+        let len = if two.contains(&&bytes[p..p + 2]) {
             2
-        } else if matches!(bytes[p], b'+' | b'*' | b'&' | b'|' | b'^') {
+        } else if one.contains(&bytes[p]) {
             1
         } else {
             continue;
         };
-        if bytes[p - 1] != b' ' || bytes[p + len] != b' ' {
-            continue;
-        }
-        let own = precedence(&text[p..p + len]).unwrap_or(0);
-        let Some(mut left) = scan_left(bytes, p - 1, text) else { continue };
-        let before = loop {
-            match operator_before(text, left) {
-                Some((prec, at)) if prec > own && prec >= 10 && binary_at(bytes, at, at + 1) => {
-                    match scan_left(bytes, at - 1, text) {
-                        Some(next) => left = next,
-                        None => break None,
-                    }
-                }
-                other => break other.map(|(prec, _)| prec),
-            }
-        };
-        let Some(mut right) = scan_right(bytes, p + len + 1, text) else { continue };
-        let after = loop {
-            match operator_after(text, right) {
-                Some((prec, end)) if prec > own && prec >= 10 && binary_at(bytes, end - 1, end) => {
-                    match scan_right(bytes, end + 1, text) {
-                        Some(next) => right = next,
-                        None => break None,
-                    }
-                }
-                other => break other.map(|(prec, _)| prec),
-            }
-        };
-        if left < start {
-            continue;
-        }
-        if before.is_some_and(|b| b < own) && after.is_some_and(|a| a <= own) {
-            out.push((left, p - 1, p + len + 1, right));
-        }
+        out.extend(operands(text, start, p, len));
     }
     out
+}
+
+fn swaps(text: &str) -> Vec<(usize, usize, usize, usize)> {
+    binary_sites(text, &[b"==", b"!="], b"+*&|^")
+}
+
+fn compares(text: &str) -> Vec<(usize, usize, usize, usize)> {
+    binary_sites(text, &[b"==", b"!=", b"<=", b">="], b"<>")
+}
+
+fn is_number(text: &str) -> bool {
+    number(text.trim_start_matches('-')).is_some()
+}
+
+fn cast_compare(text: &str, site: usize, kind: &str) -> String {
+    let Some(&(ls, le, rs, re)) = compares(text).get(site) else { return text.to_string() };
+    let cast = |operand: &str| {
+        if is_number(operand) { operand.to_string() } else { format!("({kind})({operand})") }
+    };
+    format!(
+        "{}{}{}{}{}",
+        &text[..ls],
+        cast(&text[ls..le]),
+        &text[le..rs],
+        cast(&text[rs..re]),
+        &text[re..]
+    )
+}
+
+fn zero_tests(text: &str) -> Vec<(usize, usize)> {
+    compares(text)
+        .into_iter()
+        .filter(|&(_, le, rs, re)| {
+            &text[rs..re] == "0" && matches!(text[le + 1..rs - 1].trim(), "!=" | ">" | "==" | "<=")
+        })
+        .map(|(_, le, rs, _)| (le + 1, rs - 1))
+        .collect()
+}
+
+fn flip_zero_test(text: &str, site: usize) -> String {
+    let Some(&(start, end)) = zero_tests(text).get(site) else { return text.to_string() };
+    let op = match &text[start..end] {
+        "!=" => ">",
+        ">" => "!=",
+        "==" => "<=",
+        _ => "==",
+    };
+    format!("{}{op}{}", &text[..start], &text[end..])
+}
+
+static NARROW_ARG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\w\(|, )\(u?int(?:8|16)_t\)").unwrap());
+
+fn wide_args(text: &str) -> String {
+    let body = body_start(text);
+    format!("{}{}", &text[..body], NARROW_ARG.replace_all(&text[body..], "$1"))
 }
 
 fn swap(text: &str, site: usize) -> String {
@@ -920,8 +1003,9 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 15] = [
+const ORDER: [&str; 16] = [
     "shadow-param",
+    "wide-args",
     "narrow",
     "float",
     "signed",
@@ -957,6 +1041,19 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "trim-args" => trim_args(&text),
             "void-ret" => void_result(&text),
             "shadow-param" => shadow_param(&text),
+            "wide-args" => wide_args(&text),
+            other if other.starts_with("scmp@") => match other[5..].parse() {
+                Ok(site) => cast_compare(&text, site, "int32_t"),
+                Err(_) => bail!("bad compare site {other:?}"),
+            },
+            other if other.starts_with("nz@") => match other[3..].parse() {
+                Ok(site) => flip_zero_test(&text, site),
+                Err(_) => bail!("bad zero test site {other:?}"),
+            },
+            other if other.starts_with("ucmp@") => match other[5..].parse() {
+                Ok(site) => cast_compare(&text, site, "uint32_t"),
+                Err(_) => bail!("bad compare site {other:?}"),
+            },
             other if other.starts_with("inline@") => inline_name(&text, &other[7..]),
             "reverse-locals" => reverse_locals(&text),
             other if other.starts_with("swap@") => match other[5..].parse() {
@@ -975,12 +1072,16 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 },
                 None => bail!("bad move site {other:?}"),
             },
+            other if other.starts_with("nar@") => match other[4..].parse() {
+                Ok(site) => narrow_type(&text, site),
+                Err(_) => bail!("bad width site {other:?}"),
+            },
             other if other.starts_with("flip@") => match other[5..].parse() {
                 Ok(site) => flip_type(&text, site),
                 Err(_) => bail!("bad type site {other:?}"),
             },
             other => bail!(
-                "unknown seed variant {other:?} (known: prototypes, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, cmp@N, swap@N, flip@N, sign@NAME, move@A:B, inline@NAME)"
+                "unknown seed variant {other:?} (known: prototypes, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME)"
             ),
         };
     }
@@ -1047,6 +1148,44 @@ mod tests {
             inline_name(text, "v1"),
             "int f(int a1)\n{\n    int v1, v2;\n\n    g((a1 + 8));\n    v2 = h();\n    v2 = v2 + 1;\n    k((a1 + 8), v2);\n    return 0;\n}\n"
         );
+    }
+
+    #[test]
+    fn compares_take_casts_and_args_widen() {
+        let head = "int f(int a1)\n{\n";
+        let t = |body: &str, site: usize, kind: &str| {
+            cast_compare(&format!("{head}{body}"), site, kind)[head.len()..].to_string()
+        };
+        assert_eq!(
+            t("    if (v1->f0x8_32 - a1 < 5) {\n", 0, "int32_t"),
+            "    if ((int32_t)(v1->f0x8_32 - a1) < 5) {\n"
+        );
+        assert_eq!(
+            t("    if (a1 >= v2 && x != 0) {\n", 1, "uint32_t"),
+            "    if (a1 >= v2 && (uint32_t)(x) != 0) {\n"
+        );
+        assert_eq!(compares(&format!("{head}    x = a << 2;\n    y = p->q;\n")).len(), 0);
+        assert_eq!(
+            wide_args(&format!("{head}    g((uint8_t)*(uint32_u *)&g_1, (uint16_t)a1);\n"))
+                [head.len()..]
+                .to_string(),
+            "    g(*(uint32_u *)&g_1, a1);\n"
+        );
+    }
+
+    #[test]
+    fn one_wide_type_narrows() {
+        let text = "int f(uint64_t a1, uint64_t a2)\n{\n    uint64_t v1;\n";
+        assert_eq!(narrow_type(text, 1), "int f(uint64_t a1, uint32_t a2)\n{\n    uint64_t v1;\n");
+        assert!(sites(text).contains(&"nar@2".to_string()));
+    }
+
+    #[test]
+    fn zero_tests_flip() {
+        let text = "int f(int a1)\n{\n    if (v1->f0x7c_32 != 0 && a1 == 0) {\n";
+        assert_eq!(zero_tests(text).len(), 2);
+        assert!(flip_zero_test(text, 0).contains("v1->f0x7c_32 > 0 && a1 == 0"));
+        assert!(flip_zero_test(text, 1).contains("v1->f0x7c_32 != 0 && a1 <= 0"));
     }
 
     #[test]
@@ -1203,7 +1342,20 @@ mod tests {
         let s = "struct s { uint32_t f0x4_32; };\nvoid f(uint32_t a1)\n{\n    uint32_t v1, v2;\n\n    if (v1 > 4 && v2 < 9) {\n";
         assert_eq!(
             sites(s),
-            ["cmp@0", "cmp@1", "sign@a1", "sign@f0x4_32", "sign@v1", "sign@v2", "flip@1", "flip@2"]
+            [
+                "cmp@0",
+                "cmp@1",
+                "scmp@0",
+                "ucmp@0",
+                "scmp@1",
+                "ucmp@1",
+                "sign@a1",
+                "sign@f0x4_32",
+                "sign@v1",
+                "sign@v2",
+                "flip@1",
+                "flip@2"
+            ]
         );
         assert_eq!(
             apply(s, &["flip@1".into()]).unwrap().lines().nth(1),
