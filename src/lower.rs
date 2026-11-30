@@ -681,6 +681,114 @@ fn remat(text: &str, copy: usize, user: usize) -> String {
     lines.concat()
 }
 
+static DIRECT_CALL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(fn_[0-9A-Fa-f]{8})\(").unwrap());
+
+fn eight_arg_callees(text: &str) -> Vec<String> {
+    let body = body_start(text);
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    for c in DIRECT_CALL.captures_iter(&text[body..]) {
+        let name = c.get(1).unwrap();
+        let open = body + name.end();
+        let Some(close) = matching(bytes, open) else { continue };
+        if top_level_args(&text[open + 1..close]).len() == 8
+            && !out.iter().any(|n| n == name.as_str())
+        {
+            out.push(name.as_str().to_string());
+        }
+    }
+    out
+}
+
+pub fn float_tail_moves(text: &str) -> Vec<String> {
+    if eight_arg_callees(text).is_empty() {
+        return Vec::new();
+    }
+    [2, 4, 6].iter().map(|k| format!("fpad@{k}")).collect()
+}
+
+fn float_tail(text: &str, count: usize) -> String {
+    let body = body_start(text);
+    let head = text[..body].trim_end_matches(['{', '\n']);
+    let line = head.rfind('\n').map_or(0, |i| i + 1);
+    let (Some(open), true) = (head[line..].find('('), head.ends_with(')')) else {
+        return text.to_string();
+    };
+    let own = head[line..line + open].rsplit([' ', '*']).next().unwrap_or("");
+    let inner = &head[line + open + 1..head.len() - 1];
+    let mut params: Vec<String> = match inner.trim() {
+        "" | "void" => Vec::new(),
+        list if list.contains('(') => return text.to_string(),
+        list => list.split(", ").map(String::from).collect(),
+    };
+    if params.len() > 8 {
+        return text.to_string();
+    }
+    let mut types: HashMap<String, String> = HashMap::new();
+    for (i, p) in params.iter().enumerate() {
+        let name = format!("a{}", i + 1);
+        let Some(kind) = p.strip_suffix(&name) else { return text.to_string() };
+        if !kind.ends_with([' ', '*']) {
+            return text.to_string();
+        }
+        types.insert(name, kind.trim_end().to_string());
+    }
+    let callees: Vec<String> = eight_arg_callees(text).into_iter().filter(|c| c != own).collect();
+    if callees.is_empty() {
+        return text.to_string();
+    }
+    while params.len() < 8 {
+        params.push(format!("uint32_t a{}", params.len() + 1));
+    }
+    let extra: Vec<String> = (9..9 + count).map(|i| format!("a{i}")).collect();
+    params.extend(extra.iter().map(|e| format!("double {e}")));
+    let mut out_head =
+        format!("{}{}){}", &text[..line + open + 1], params.join(", "), &text[head.len()..body]);
+    let mut out_body = text[body..].to_string();
+    let mut prototypes = Vec::new();
+    for callee in &callees {
+        let used = Regex::new(&format!(r"(?:=|return|\()\s*(?:\([^()]*\)\s*)?\b{callee}\("))
+            .unwrap()
+            .is_match(&out_body);
+        let ret = if used { "uint32_t" } else { "void" };
+        let kinds = std::cell::RefCell::new(None::<Vec<String>>);
+        out_body = rewrite_calls(&out_body, callee, |args| {
+            if args.len() == 8 {
+                let mut found = kinds.borrow_mut();
+                if found.is_none() {
+                    *found = Some(
+                        args.iter()
+                            .map(|a| {
+                                types.get(*a).cloned().unwrap_or_else(|| "uint32_t".to_string())
+                            })
+                            .collect(),
+                    );
+                }
+                Some(format!("{callee}({}, {})", args.join(", "), extra.join(", ")))
+            } else {
+                let list = if args.len() == 1 && args[0].is_empty() {
+                    "void".to_string()
+                } else {
+                    vec!["uint32_t"; args.len()].join(", ")
+                };
+                Some(format!("(({ret} (*)({list})){callee})({})", args.join(", ")))
+            }
+        });
+        let mut list = kinds.into_inner().unwrap_or_default();
+        list.extend(std::iter::repeat_n("double".to_string(), count));
+        prototypes.push(format!("{ret} {callee}({});\n", list.join(", ")));
+        out_head = Regex::new(&format!(r"(?m)^[^\n]*\b{callee}\([^;{{]*\);[ \t]*\n"))
+            .unwrap()
+            .replace_all(&out_head, "")
+            .into_owned();
+    }
+    let include = "#include \"seed.h\"\n";
+    let at = out_head.find(include).map_or(0, |i| i + include.len());
+    out_head.insert_str(at, &prototypes.concat());
+    out_head + &out_body
+}
+
 pub fn remat_moves(text: &str) -> Vec<String> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let first = text[..body_start(text)].split_inclusive('\n').count();
@@ -748,6 +856,7 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend(hoist_sites(text, true).into_iter().map(|i| format!("hoist@{i}")));
     out.extend(hoist_sites(text, false).into_iter().map(|i| format!("hoistelse@{i}")));
     out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
+    out.extend((0..likely_calls(text).len()).map(|i| format!("cut@{i}")));
     out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
     let mut names = BTreeSet::new();
     for c in FIELD.captures_iter(text) {
@@ -1947,6 +2056,31 @@ fn trim_likely(text: &str, holes: bool) -> String {
     out
 }
 
+fn likely_calls(text: &str) -> Vec<(usize, usize)> {
+    let body = body_start(text);
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for (at, _) in text[body..].match_indices(") /* likely */") {
+        let close = body + at;
+        let Some(open) = matching_back(bytes, close) else { continue };
+        if open > 0 && bytes[open - 1] == b')' || open > 0 && is_word(bytes[open - 1]) {
+            out.push((open, close));
+        }
+    }
+    out
+}
+
+fn cut_last_arg(text: &str, site: usize) -> String {
+    let Some(&(open, close)) = likely_calls(text).get(site) else { return text.to_string() };
+    let inner = &text[open + 1..close];
+    let args = top_level_args(inner);
+    if args.len() < 2 {
+        return text.to_string();
+    }
+    let keep = args[..args.len() - 1].join(", ");
+    format!("{}{keep}{}", &text[..open + 1], &text[close..])
+}
+
 static VALUE_RETURN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)\breturn ([^;]+);").unwrap());
 static PURE_VALUE: LazyLock<Regex> =
@@ -2105,6 +2239,14 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Err(_) => bail!("bad compare site {other:?}"),
             },
             other if other.starts_with("inline@") => inline_name(&text, &other[7..]),
+            other if other.starts_with("cut@") => match other[4..].parse() {
+                Ok(site) => cut_last_arg(&text, site),
+                Err(_) => bail!("bad cut site {other:?}"),
+            },
+            other if other.starts_with("fpad@") => match other[5..].parse() {
+                Ok(count) if (1..=12).contains(&count) => float_tail(&text, count),
+                _ => bail!("bad float pad {other:?}"),
+            },
             other if other.starts_with("remat@") => match other[6..].split_once(':') {
                 Some((copy, user)) => match (copy.parse(), user.parse()) {
                     (Ok(copy), Ok(user)) => remat(&text, copy, user),
@@ -2138,7 +2280,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Err(_) => bail!("bad type site {other:?}"),
             },
             other => bail!(
-                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, plain-params, return-call, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME, remat@A:B)"
+                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, plain-params, return-call, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME, remat@A:B, fpad@K, cut@N)"
             ),
         };
     }
@@ -2707,5 +2849,28 @@ mod tests {
     fn remat_refuses_to_cross_a_write_to_its_inputs() {
         let t = "void fn_1(struct s *a1)\n{\n    uint32_t v1, v2;\n\n    v2 = a1->f0x4_32;\n    a1 = fn_3();\n    v1 = v2 + 1;\n}\n";
         assert!(order_sites(t).iter().all(|m| !m.starts_with("remat@")));
+    }
+
+    #[test]
+    fn fpad_passes_untouched_doubles_after_eight_arguments() {
+        let s = "#include \"seed.h\"\nvoid fn_82847DC8(uint32_t a1);\nvoid fn_8284A5E0(uint32_t a1, uint32_t a2, uint32_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)\n{\n    fn_82847DC8(a1, 0, 2, a4, a5, a6, a7, a2) /* likely */;\n    v1 = fn_82847DC8(a3);\n}\n";
+        assert_eq!(float_tail_moves(s), ["fpad@2", "fpad@4", "fpad@6"]);
+        assert_eq!(
+            apply(s, &["fpad@2".into()]).unwrap(),
+            "#include \"seed.h\"\nuint32_t fn_82847DC8(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, double, double);\nvoid fn_8284A5E0(uint32_t a1, uint32_t a2, uint32_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint32_t a8, double a9, double a10)\n{\n    fn_82847DC8(a1, 0, 2, a4, a5, a6, a7, a2, a9, a10) /* likely */;\n    v1 = ((uint32_t (*)(uint32_t))fn_82847DC8)(a3);\n}\n"
+        );
+    }
+
+    #[test]
+    fn cut_drops_the_last_argument_of_a_likely_call() {
+        let s = "void fn_82ACDA08(uint32_t a1)\n{\n    ((fn_t)v4)(v2, a2, v4, (uint32_t)lbl_82238E88) /* likely */;\n    fn_82847DC8(a1, 2) /* likely */;\n}\n";
+        assert_eq!(
+            apply(s, &["cut@0".into()]).unwrap(),
+            "void fn_82ACDA08(uint32_t a1)\n{\n    ((fn_t)v4)(v2, a2, v4) /* likely */;\n    fn_82847DC8(a1, 2) /* likely */;\n}\n"
+        );
+        assert_eq!(
+            apply(s, &["cut@1".into()]).unwrap(),
+            "void fn_82ACDA08(uint32_t a1)\n{\n    ((fn_t)v4)(v2, a2, v4, (uint32_t)lbl_82238E88) /* likely */;\n    fn_82847DC8(a1) /* likely */;\n}\n"
+        );
     }
 }

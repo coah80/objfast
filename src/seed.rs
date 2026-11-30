@@ -918,6 +918,8 @@ fn seed_batch(
                             lower::sites(&best.text).into_iter().take(project.seed_site_limit),
                         );
                     }
+                } else if m == "fpad" {
+                    moves.extend(lower::float_tail_moves(&best.text));
                 } else if m == "remat" {
                     moves.extend(lower::remat_moves(&best.text));
                 } else if m == "order" {
