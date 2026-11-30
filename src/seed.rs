@@ -934,8 +934,11 @@ fn seed_batch(
                     moves.extend(crate::idioms::early_moves(&best.text));
                 } else if m == "unalias" {
                     moves.extend(crate::idioms::unalias_moves(&best.text));
+                } else if m == "hcall" {
+                    moves.extend(lower::nested_call_moves(&best.text));
                 } else if m == "recv" {
                     moves.extend(crate::idioms::recv_moves(&best.text));
+                    moves.extend(lower::nested_call_moves(&best.text));
                 } else if m == "idioms" {
                     moves.extend(["undef32", "sgn", "mod", "forbreak"].map(String::from));
                     moves.extend(crate::idioms::early_moves(&best.text));

@@ -886,6 +886,7 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend(crate::idioms::early_moves(text));
     out.extend(crate::idioms::unalias_moves(text));
     out.extend(crate::idioms::recv_moves(text));
+    out.extend(nested_call_moves(text));
     out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
     out.extend((0..likely_calls(text).len()).map(|i| format!("cut@{i}")));
     out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
@@ -1738,6 +1739,38 @@ static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]+(\w+) = 
 static V_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bv(\d+)\b").unwrap());
 
 fn load_args(text: &str) -> Vec<(usize, usize)> {
+    call_args(text, |arg| LOAD_ARG.is_match(arg))
+}
+
+static NARROW_CAST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\((?:u?int(?:8|16|32)_t)\)").unwrap());
+static CALLEE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^fn_[0-9A-F]{8}\(").unwrap());
+
+fn is_call(arg: &str) -> bool {
+    let rest = NARROW_CAST.find(arg).map_or(arg, |m| &arg[m.end()..]);
+    let bytes = rest.as_bytes();
+    let open = if CALLEE.is_match(rest) {
+        rest.find('(').unwrap()
+    } else if rest.starts_with("((fn_t)") {
+        match matching(bytes, 0) {
+            Some(close) if bytes.get(close + 1) == Some(&b'(') => close + 1,
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    matching(bytes, open) == Some(rest.len() - 1)
+}
+
+fn nested_calls(text: &str) -> Vec<(usize, usize)> {
+    call_args(text, is_call)
+}
+
+pub fn nested_call_moves(text: &str) -> Vec<String> {
+    (0..nested_calls(text).len()).map(|i| format!("hcall@{i}")).collect()
+}
+
+fn call_args(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<(usize, usize)> {
     let body = body_start(text);
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -1758,7 +1791,7 @@ fn load_args(text: &str) -> Vec<(usize, usize)> {
                 b',' | b')' if depth == 0 => {
                     let arg = &text[start..i];
                     let lead = arg.len() - arg.trim_start().len();
-                    if LOAD_ARG.is_match(arg.trim()) {
+                    if wanted(arg.trim()) {
                         out.push((start + lead, start + lead + arg.trim().len()));
                     }
                     start = i + 1;
@@ -1771,7 +1804,11 @@ fn load_args(text: &str) -> Vec<(usize, usize)> {
 }
 
 fn preload(text: &str, site: usize, earlier: bool) -> String {
-    let Some(&(s, e)) = load_args(text).get(site) else { return text.to_string() };
+    preload_from(text, &load_args(text), site, earlier)
+}
+
+fn preload_from(text: &str, sites: &[(usize, usize)], site: usize, earlier: bool) -> String {
+    let Some(&(s, e)) = sites.get(site) else { return text.to_string() };
     let arg = &text[s..e];
     let line_start = text[..s].rfind('\n').map_or(0, |i| i + 1);
     let Some(c) =
@@ -2334,6 +2371,10 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Ok(site) => preload(&text, site, false),
                 Err(_) => bail!("bad preload site {other:?}"),
             },
+            other if other.starts_with("hcall@") => match other[6..].parse() {
+                Ok(i) => preload_from(&text, &nested_calls(&text), i, false),
+                Err(_) => bail!("bad hcall site {other:?}"),
+            },
             other if other.starts_with("early@") => match other[6..].parse() {
                 Ok(i) => crate::idioms::early(&text, i),
                 Err(_) => bail!("bad early site {other:?}"),
@@ -2712,6 +2753,19 @@ mod tests {
             apply(text, &["pre-args".to_string()])
                 .unwrap()
                 .contains("v3 = fn_8258FBE8(v4, (uint32_t)a3);")
+        );
+    }
+
+    #[test]
+    fn hcall_hoists_a_nested_call() {
+        let text = "void f(uint32_t a2)\n{\n    uint32_t v2;\n\n    v3->f0x30_32 = (uint32_t)fn_829C51C0(a2, fn_82995498(a2), 0);\n}\n";
+        assert_eq!(nested_call_moves(text), vec!["hcall@0"]);
+        let out = apply(text, &["hcall@0".to_string()]).unwrap();
+        assert!(
+            out.contains(
+                "    v4 = fn_82995498(a2);\n    v3->f0x30_32 = (uint32_t)fn_829C51C0(a2, v4, 0);"
+            ),
+            "{out}"
         );
     }
 
