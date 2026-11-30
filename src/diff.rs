@@ -76,12 +76,21 @@ pub fn diff(
 ) -> Result<Outcome> {
     let config = config();
     let base_name = base_symbol.unwrap_or(symbol);
-    let linked = |path: &Path, name: &str| -> Result<Vec<u8>> {
-        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(crate::link::link_local(&data, name))
+    let read = |path: &Path| -> Result<Vec<u8>> {
+        std::fs::read(path).with_context(|| format!("reading {}", path.display()))
     };
-    let target_data = linked(target, symbol)?;
-    let base_data = linked(base, base_name)?;
+    let target_raw = read(target)?;
+    let mut base_raw = read(base)?;
+    let funclet = crate::link::is_funclet(&target_raw, symbol);
+    if funclet || crate::link::has_unwinds(&base_raw) {
+        let layout = target.parent().and_then(|dir| crate::link::eh_layout(dir, symbol));
+        let (parent, funclets) = layout.unwrap_or_default();
+        base_raw = crate::link::prepare_base(&base_raw, Some(&parent), &funclets);
+    } else {
+        base_raw = crate::link::prepare_base(&base_raw, None, &[]);
+    }
+    let target_data = crate::link::link_local(&target_raw, symbol);
+    let base_data = crate::link::link_local(&base_raw, base_name);
     let paired = crate::link::pair_tables(&target_data, symbol, &base_data, base_name);
     let base_data = paired.data;
     let target_obj = read::parse(&target_data, &config, DiffSide::Target)

@@ -196,6 +196,153 @@ fn resolve(d: &mut [u8], h: &Header, syms: &[Option<Symbol>], function: &Symbol)
     Some(())
 }
 
+fn section_name(d: &[u8], h: &Header, number: usize) -> Option<String> {
+    let at = h.first_section + (number - 1) * 40;
+    let raw = d.get(at..at + 8)?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(8);
+    Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+}
+
+fn first_word(d: &[u8], symbol: &str) -> Option<u32> {
+    let h = header(d)?;
+    let syms = symbols(d, &h)?;
+    let sym = syms.iter().flatten().find(|s| s.name == symbol)?;
+    let number = usize::try_from(sym.section).ok().filter(|&n| n >= 1 && n <= h.sections)?;
+    let s = section(d, &h, number)?;
+    word(d, s.raw + sym.value as usize)
+}
+
+pub fn is_funclet(d: &[u8], symbol: &str) -> bool {
+    first_word(d, symbol).is_some_and(|w| w >> 16 == 0x3bec && w & 0x8000 != 0)
+}
+
+fn aliases(d: &[u8]) -> crate::carve::Names {
+    let mut names = crate::carve::Names::new();
+    let Some(h) = header(d) else { return names };
+    for number in 1..=h.sections {
+        if section_name(d, &h, number).as_deref() != Some(".drectve") {
+            continue;
+        }
+        let Some(s) = section(d, &h, number) else { continue };
+        let Some(text) = d.get(s.raw..s.raw + s.size) else { continue };
+        let text = String::from_utf8_lossy(text);
+        for part in text.split_whitespace() {
+            let part = part.trim_matches('"');
+            let Some(at) = part.find(':') else { continue };
+            if !part[..at].eq_ignore_ascii_case("/alternatename") {
+                continue;
+            }
+            if let Some((from, to)) = part[at + 1..].trim_matches('"').split_once('=') {
+                names.insert(from.as_bytes().to_vec(), to.as_bytes().to_vec());
+            }
+        }
+    }
+    names
+}
+
+fn unwinds(d: &[u8], parent: &str) -> Vec<String> {
+    let Some(h) = header(d) else { return Vec::new() };
+    let Some(syms) = symbols(d, &h) else { return Vec::new() };
+    let Some(owner) = syms.iter().flatten().find(|s| s.name == parent) else { return Vec::new() };
+    let mut found: Vec<(u32, String)> = syms
+        .iter()
+        .flatten()
+        .filter(|s| s.section == owner.section && s.name.starts_with("__unwind$"))
+        .map(|s| (s.value, s.name.clone()))
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, n)| n).collect()
+}
+
+pub fn has_unwinds(d: &[u8]) -> bool {
+    let Some(h) = header(d) else { return false };
+    symbols(d, &h)
+        .is_some_and(|syms| syms.iter().flatten().any(|s| s.name.starts_with("__unwind$")))
+}
+
+fn make_functions(d: &mut [u8], names: &[String]) {
+    let Some(h) = header(d) else { return };
+    let mut i = 0;
+    while i < h.symbols {
+        let at = h.symtab + i * 18;
+        let Some(aux) = d.get(at + 17).copied() else { return };
+        let strings = h.symtab + h.symbols * 18;
+        let raw = &d[at..at + 8];
+        let name = if raw[..4] == [0; 4] {
+            let start = strings + u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            let end = d[start..].iter().position(|&b| b == 0).map_or(start, |p| start + p);
+            String::from_utf8_lossy(&d[start..end]).into_owned()
+        } else {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(8);
+            String::from_utf8_lossy(&raw[..end]).into_owned()
+        };
+        if names.contains(&name) {
+            d[at + 14..at + 16].copy_from_slice(&0x20u16.to_le_bytes());
+            d[at + 16] = 2;
+        }
+        i += 1 + aux as usize;
+    }
+}
+
+pub fn prepare_base(base: &[u8], parent: Option<&str>, funclets: &[String]) -> Vec<u8> {
+    let mut names = aliases(base);
+    let mut renamed = Vec::new();
+    if let Some(parent) = parent {
+        for (from, to) in unwinds(base, parent).into_iter().zip(funclets) {
+            names.insert(from.into_bytes(), to.as_bytes().to_vec());
+            renamed.push(to.clone());
+        }
+    }
+    if names.is_empty() {
+        return base.to_vec();
+    }
+    let mut out = crate::carve::rename(base, &names).unwrap_or_else(|_| base.to_vec());
+    make_functions(&mut out, &renamed);
+    out
+}
+
+static LAYOUT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
+fn functions_in(dir: &std::path::Path) -> &'static [u32] {
+    LAYOUT.get_or_init(|| {
+        let mut all: Vec<u32> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().into_string().ok()?;
+                        let stem = name.strip_suffix(".obj")?;
+                        stem.starts_with("fn_").then(|| address_in_name(stem)).flatten()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        all.sort_unstable();
+        all
+    })
+}
+
+fn target_is_funclet(dir: &std::path::Path, address: u32) -> bool {
+    let name = format!("fn_{address:08X}");
+    std::fs::read(dir.join(format!("{name}.obj"))).is_ok_and(|d| is_funclet(&d, &name))
+}
+
+pub fn eh_layout(dir: &std::path::Path, symbol: &str) -> Option<(String, Vec<String>)> {
+    let all = functions_in(dir);
+    let address = address_in_name(symbol)?;
+    let mut at = all.binary_search(&address).ok()?;
+    while target_is_funclet(dir, all[at]) {
+        at = at.checked_sub(1)?;
+    }
+    let parent = format!("fn_{:08X}", all[at]);
+    let funclets = all[at + 1..]
+        .iter()
+        .take_while(|&&a| target_is_funclet(dir, a))
+        .map(|a| format!("fn_{a:08X}"))
+        .collect();
+    Some((parent, funclets))
+}
+
 struct Linked {
     syms: Vec<Option<Symbol>>,
     number: usize,
