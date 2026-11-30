@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
@@ -330,6 +330,59 @@ static SHADOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*\w+ (shadow_\d+); // in the caller's frame: entry sp \+ \d+\n").unwrap()
 });
 
+static STACK_ARG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*(\w+) (stack_arg_\d+); // in the caller's frame: entry sp \+ (\d+)\n")
+        .unwrap()
+});
+
+fn stack_params(text: &str) -> String {
+    let body = body_start(text);
+    let head = text[..body].trim_end_matches(['{', '\n']);
+    let line = head.rfind('\n').map_or(0, |i| i + 1);
+    let (Some(open), true) = (head[line..].find('('), head.ends_with(')')) else {
+        return text.to_string();
+    };
+    let inner = &head[line + open + 1..head.len() - 1];
+    let mut params: Vec<String> = match inner.trim() {
+        "" | "void" => Vec::new(),
+        list if list.contains('(') => return text.to_string(),
+        list => list.split(", ").map(String::from).collect(),
+    };
+    for (i, p) in params.iter().enumerate() {
+        if !p.ends_with(&format!(" a{}", i + 1)) && !p.ends_with(&format!("*a{}", i + 1)) {
+            return text.to_string();
+        }
+    }
+    let mut renames = Vec::new();
+    for c in STACK_ARG.captures_iter(text) {
+        let Ok(offset) = c[3].parse::<usize>() else { return text.to_string() };
+        let wide = c[1].contains("64");
+        let base = if wide { 80 } else { 84 };
+        if offset < base || (offset - base) % 8 != 0 {
+            return text.to_string();
+        }
+        renames.push((c[1].to_string(), c[2].to_string(), 9 + (offset - base) / 8));
+    }
+    let Some(last) = renames.iter().map(|r| r.2).max() else { return text.to_string() };
+    for position in params.len() + 1..=last {
+        match renames.iter().find(|r| r.2 == position) {
+            Some((kind, _, _)) => params.push(format!("{kind} a{position}")),
+            None => params.push(format!("uint32_t a{position}")),
+        }
+    }
+    let mut out =
+        format!("{}{}){}", &text[..line + open + 1], params.join(", "), &text[head.len()..body]);
+    let rest = STACK_ARG.replace_all(&text[body..], "").into_owned();
+    out.push_str(&rest);
+    for (_, name, position) in &renames {
+        out = Regex::new(&format!(r"\b{name}\b"))
+            .unwrap()
+            .replace_all(&out, format!("a{position}"))
+            .into_owned();
+    }
+    out
+}
+
 fn shadow_param(text: &str) -> String {
     let names: Vec<String> = SHADOW.captures_iter(text).map(|c| c[1].to_string()).collect();
     let mut text = text.to_string();
@@ -474,6 +527,8 @@ pub fn sites(text: &str) -> Vec<String> {
     let compares = compares(text).len();
     out.extend((0..compares).flat_map(|i| [format!("scmp@{i}"), format!("ucmp@{i}")]));
     out.extend((0..zero_tests(text).len()).map(|i| format!("nz@{i}")));
+    out.extend((0..masks(text).len()).map(|i| format!("mask@{i}")));
+    out.extend((0..arms(text).len()).map(|i| format!("arm@{i}")));
     let mut names = BTreeSet::new();
     for c in FIELD.captures_iter(text) {
         names.insert(c[1].to_string());
@@ -932,30 +987,227 @@ static UNUSED_ARRAY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^[ \t]+[\w ]+?\*? ?(\w+)\[\d+\];\n").unwrap());
 
 fn drop_unused(text: &str) -> String {
-    let mut out = text.to_string();
-    for c in UNUSED_ARRAY.captures_iter(text) {
+    let (head, body) = text.split_at(body_start(text));
+    let mut out = body.to_string();
+    for c in UNUSED_ARRAY.captures_iter(body) {
         let name = Regex::new(&format!(r"\b{}\b", regex::escape(&c[1]))).unwrap();
         if name.find_iter(text).count() == 1 {
             out = out.replacen(&c[0], "", 1);
         }
     }
-    out
+    format!("{head}{out}")
 }
 
 fn reverse_locals(text: &str) -> String {
-    let found: Vec<_> = UNUSED_ARRAY.find_iter(text).collect();
+    let (head, body) = text.split_at(body_start(text));
+    let found: Vec<_> = UNUSED_ARRAY.find_iter(body).collect();
     if found.len() < 2 {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
+    out.push_str(head);
     let mut last = 0;
     for (i, m) in found.iter().enumerate() {
-        out.push_str(&text[last..m.start()]);
+        out.push_str(&body[last..m.start()]);
         out.push_str(found[found.len() - 1 - i].as_str());
         last = m.end();
     }
-    out.push_str(&text[last..]);
+    out.push_str(&body[last..]);
     out
+}
+
+fn masks(text: &str) -> Vec<(usize, usize, usize, usize)> {
+    binary_sites(text, &[], b"&")
+        .into_iter()
+        .filter(|&(_, _, rs, re)| matches!(&text[rs..re], "0xffff" | "0xff"))
+        .collect()
+}
+
+fn mask_cast(text: &str, site: usize) -> String {
+    let Some(&(ls, le, rs, re)) = masks(text).get(site) else { return text.to_string() };
+    let kind = if &text[rs..re] == "0xff" { "uint8_t" } else { "uint16_t" };
+    format!("{}({kind})({}){}", &text[..ls], &text[ls..le], &text[re..])
+}
+
+static BRANCH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([ \t]*)((?:\} else )?if \()(.*)(\) \{)$").unwrap());
+
+fn negate(cond: &str) -> String {
+    let ops = top_level_operators(cond);
+    let compare: Vec<_> = ops
+        .iter()
+        .filter(|&&(s, e)| matches!(&cond[s..e], "==" | "!=" | "<" | ">" | "<=" | ">="))
+        .collect();
+    let arithmetic = ops.iter().all(|&(s, e)| {
+        matches!(
+            &cond[s..e],
+            "==" | "!=" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
+        )
+    });
+    if arithmetic && compare.len() == 1 {
+        let (s, e) = *compare[0];
+        let flipped = match &cond[s..e] {
+            "==" => "!=",
+            "!=" => "==",
+            "<" => ">=",
+            ">=" => "<",
+            ">" => "<=",
+            _ => ">",
+        };
+        return format!("{}{flipped}{}", &cond[..s], &cond[e..]);
+    }
+    format!("!({cond})")
+}
+
+fn arms(text: &str) -> Vec<(usize, usize, usize)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(c) = BRANCH.captures(line) else { continue };
+        let indent = &c[1];
+        let close = |from: usize| {
+            (from..lines.len())
+                .find(|&j| lines[j].strip_prefix(indent).is_some_and(|rest| rest.starts_with('}')))
+        };
+        let Some(middle) = close(i + 1) else { continue };
+        if lines[middle] != format!("{indent}}} else {{") {
+            continue;
+        }
+        let Some(end) = close(middle + 1) else { continue };
+        if lines[end] == format!("{indent}}}") {
+            out.push((i, middle, end));
+        }
+    }
+    out
+}
+
+fn swap_arms(text: &str, site: usize) -> String {
+    let Some(&(head, middle, end)) = arms(text).get(site) else { return text.to_string() };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let Some(c) = BRANCH.captures(lines[head]) else { return text.to_string() };
+    let mut out: Vec<String> = lines[..head].iter().map(|l| l.to_string()).collect();
+    out.push(format!("{}{}{}{}", &c[1], &c[2], negate(&c[3]), &c[4]));
+    out.extend(lines[middle + 1..end].iter().map(|l| l.to_string()));
+    out.push(lines[middle].to_string());
+    out.extend(lines[head + 1..middle].iter().map(|l| l.to_string()));
+    out.extend(lines[end..].iter().map(|l| l.to_string()));
+    out.join("\n")
+}
+
+static LOCAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^[ \t]+(u?int(?:8|16|32|64)_t|float|double) local_([0-9a-f]+)(?:\[(\d+)\])?;\n",
+    )
+    .unwrap()
+});
+static LOCAL_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\blocal_([0-9a-f]+)\b").unwrap());
+
+struct Local {
+    kind: String,
+    name: String,
+    depth: u64,
+    unit: u64,
+    count: Option<u64>,
+    start: usize,
+    end: usize,
+    taken: bool,
+}
+
+fn stack_locals(text: &str) -> Vec<Local> {
+    let mut out: Vec<Local> = LOCAL
+        .captures_iter(text)
+        .filter_map(|c| {
+            let unit = match &c[1] {
+                "uint8_t" | "int8_t" => 1,
+                "uint16_t" | "int16_t" => 2,
+                "uint32_t" | "int32_t" | "float" => 4,
+                _ => 8,
+            };
+            let count = c.get(3).and_then(|n| n.as_str().parse().ok());
+            let whole = c.get(0)?;
+            let name = c[2].to_string();
+            let taken = count.is_some() || text.contains(&format!("&local_{name}"));
+            Some(Local {
+                kind: c[1].to_string(),
+                depth: u64::from_str_radix(&name, 16).ok()?,
+                name,
+                unit,
+                count,
+                start: whole.start(),
+                end: whole.end(),
+                taken,
+            })
+        })
+        .collect();
+    out.sort_by_key(|l| std::cmp::Reverse(l.depth));
+    out
+}
+
+fn layout(group: &[&Local]) -> Option<String> {
+    let base = group[0].depth;
+    let mut at = 0;
+    let mut fields = Vec::new();
+    for l in group {
+        let offset = base.checked_sub(l.depth)?;
+        if offset < at || offset % l.unit != 0 {
+            return None;
+        }
+        if offset > at {
+            fields.push(format!("uint8_t _p{offset:x}[{}];", offset - at));
+        }
+        let size = l.unit * l.count.unwrap_or(1);
+        match l.count {
+            Some(n) => fields.push(format!("{} f{}[{n}];", l.kind, l.name)),
+            None => fields.push(format!("{} f{};", l.kind, l.name)),
+        }
+        at = offset + size;
+    }
+    Some(format!("struct {{ {} }} local_{};\n", fields.join(" "), group[0].name))
+}
+
+fn merge_locals(text: &str, all: bool) -> String {
+    let locals = stack_locals(text);
+    let mut groups: Vec<Vec<&Local>> = Vec::new();
+    for l in &locals {
+        match groups.last_mut() {
+            Some(group) if all || !l.taken => group.push(l),
+            _ if l.taken || all => groups.push(vec![l]),
+            _ => {}
+        }
+    }
+    groups.retain(|g| g.len() > 1 && g.iter().any(|l| l.taken));
+    if groups.is_empty() {
+        return text.to_string();
+    }
+    let mut owner = HashMap::new();
+    let mut edits = Vec::new();
+    for group in &groups {
+        let Some(decl) = layout(group) else { return text.to_string() };
+        for (i, l) in group.iter().enumerate() {
+            owner.insert(l.name.clone(), group[0].name.clone());
+            edits.push((l.start, l.end, if i == 0 { decl.clone() } else { String::new() }));
+        }
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut last = 0;
+    for (start, end, decl) in edits {
+        out.push_str(&rename_locals(&text[last..start], &owner));
+        out.push_str(&decl);
+        last = end;
+    }
+    out.push_str(&rename_locals(&text[last..], &owner));
+    out
+}
+
+fn rename_locals(text: &str, owner: &HashMap<String, String>) -> String {
+    LOCAL_NAME
+        .replace_all(text, |c: &Captures| match owner.get(&c[1]) {
+            Some(root) => format!("local_{root}.f{}", &c[1]),
+            None => c[0].to_string(),
+        })
+        .into_owned()
 }
 
 static PASSED_THROUGH: LazyLock<Regex> = LazyLock::new(|| {
@@ -1003,8 +1255,9 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 16] = [
+const ORDER: [&str; 19] = [
     "shadow-param",
+    "stack-params",
     "wide-args",
     "narrow",
     "float",
@@ -1015,6 +1268,8 @@ const ORDER: [&str; 16] = [
     "chain-this",
     "neg-const",
     "noarg-param",
+    "merge-locals",
+    "merge-all-locals",
     "drop-unused",
     "reverse-locals",
     "trim-args",
@@ -1038,13 +1293,24 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "neg-const" => BIG_EQUALITY.replace_all(&text, "$1 (int32_t)$2").into_owned(),
             "noarg-param" => noarg_param(&text),
             "drop-unused" => drop_unused(&text),
+            "merge-locals" => merge_locals(&text, false),
+            "merge-all-locals" => merge_locals(&text, true),
             "trim-args" => trim_args(&text),
             "void-ret" => void_result(&text),
             "shadow-param" => shadow_param(&text),
+            "stack-params" => stack_params(&text),
             "wide-args" => wide_args(&text),
             other if other.starts_with("scmp@") => match other[5..].parse() {
                 Ok(site) => cast_compare(&text, site, "int32_t"),
                 Err(_) => bail!("bad compare site {other:?}"),
+            },
+            other if other.starts_with("mask@") => match other[5..].parse() {
+                Ok(site) => mask_cast(&text, site),
+                Err(_) => bail!("bad mask site {other:?}"),
+            },
+            other if other.starts_with("arm@") => match other[4..].parse() {
+                Ok(site) => swap_arms(&text, site),
+                Err(_) => bail!("bad arm site {other:?}"),
             },
             other if other.starts_with("nz@") => match other[3..].parse() {
                 Ok(site) => flip_zero_test(&text, site),
@@ -1178,6 +1444,55 @@ mod tests {
         let text = "int f(uint64_t a1, uint64_t a2)\n{\n    uint64_t v1;\n";
         assert_eq!(narrow_type(text, 1), "int f(uint64_t a1, uint32_t a2)\n{\n    uint64_t v1;\n");
         assert!(sites(text).contains(&"nar@2".to_string()));
+    }
+
+    #[test]
+    fn stack_params_become_parameters() {
+        let text = "// x\nuint32_t f(uint32_t a1, float a2)\n{\n    uint32_t v1;\n    uint32_t stack_arg_1; // in the caller's frame: entry sp + 84\n    int32_t stack_arg_3; // in the caller's frame: entry sp + 100\n\n    v1 = stack_arg_1 + stack_arg_3;\n    return v1;\n}\n";
+        let out = stack_params(text);
+        assert_eq!(
+            out,
+            "// x\nuint32_t f(uint32_t a1, float a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9, uint32_t a10, int32_t a11)\n{\n    uint32_t v1;\n\n    v1 = a9 + a11;\n    return v1;\n}\n"
+        );
+        let known = "uint32_t f(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9)\n{\n    uint32_t stack_arg_1; // in the caller's frame: entry sp + 84\n\n    return stack_arg_1;\n}\n";
+        assert!(stack_params(known).ends_with("uint32_t a9)\n{\n\n    return a9;\n}\n"));
+    }
+
+    #[test]
+    fn local_moves_leave_struct_pads() {
+        let text = "struct a {\n    uint8_t _pad_0x0[4];\n    uint32_t f0x4_32;\n};\nstruct b {\n    uint8_t _pad_0x0[2000];\n    uint32_t f0x7d0_32;\n};\nint f(void)\n{\n    uint8_t local_40[8];\n    uint8_t local_30[16];\n\n    return g(local_30);\n}\n";
+        let reversed = reverse_locals(text);
+        assert!(reversed.starts_with(&text[..text.find("int f").unwrap()]));
+        assert!(reversed.contains("    uint8_t local_30[16];\n    uint8_t local_40[8];\n"));
+        let dropped = drop_unused(text);
+        assert!(dropped.contains("_pad_0x0[2000]") && !dropped.contains("local_40"));
+    }
+
+    #[test]
+    fn arms_swap_and_masks_cast() {
+        let text = "int f(int a1)\n{\n    if (a1 + 1 == 4) {\n        g(1);\n    } else {\n        if (a1) {\n            g(3);\n        }\n        g(2);\n    }\n    return a1 & 0xffff;\n}\n";
+        assert_eq!(arms(text).len(), 1);
+        assert_eq!(
+            swap_arms(text, 0),
+            "int f(int a1)\n{\n    if (a1 + 1 != 4) {\n        if (a1) {\n            g(3);\n        }\n        g(2);\n    } else {\n        g(1);\n    }\n    return a1 & 0xffff;\n}\n"
+        );
+        assert_eq!(masks(text).len(), 1);
+        assert!(mask_cast(text, 0).contains("return (uint16_t)(a1);"));
+        assert_eq!(negate("a && b"), "!(a && b)");
+    }
+
+    #[test]
+    fn merge_locals_rebuilds_the_struct() {
+        let text = "int f(int a2)\n{\n    uint32_t v1;\n    uint32_t local_30;\n    uint32_t local_2c;\n    uint8_t local_24;\n    uint32_t local_20;\n\n    local_30 = 1;\n    local_2c = 2;\n    local_24 = 3;\n    local_20 = 4;\n    return g(&local_30);\n}\n";
+        let out = merge_locals(text, false);
+        assert!(out.contains("struct { uint32_t f30; uint32_t f2c; uint8_t _pc[4]; uint8_t f24; uint8_t _p10[3]; uint32_t f20; } local_30;\n"), "{out}");
+        assert!(out.contains("local_30.f2c = 2;"));
+        assert!(out.contains("g(&local_30.f30)"));
+        assert!(!out.contains("uint32_t local_2c;"));
+        assert_eq!(
+            merge_locals("int f()\n{\n    uint32_t local_30;\n    return local_30;\n}\n", true),
+            "int f()\n{\n    uint32_t local_30;\n    return local_30;\n}\n"
+        );
     }
 
     #[test]

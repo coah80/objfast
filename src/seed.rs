@@ -78,6 +78,7 @@ struct Translator {
     prototypes: HashMap<String, String>,
     thunks: HashMap<String, Vec<String>>,
     strings: HashMap<String, Vec<u64>>,
+    literals: HashMap<u64, String>,
 }
 
 fn load_strings(seeds: &Path) -> HashMap<String, Vec<u64>> {
@@ -288,6 +289,19 @@ impl Translator {
         Some((text, symbol))
     }
 
+    fn literal_at(&self, token: &str, refs: &HashSet<String>) -> Option<String> {
+        let hex = token.strip_prefix("0x")?.trim_end_matches(['u', 'U', 'l', 'L']);
+        let text = self.literals.get(&u64::from_str_radix(hex, 16).ok()?)?;
+        if !refs.iter().any(|r| r.starts_with("??_C@")) {
+            return None;
+        }
+        let address = u64::from_str_radix(hex, 16).ok()?;
+        if self.containing(address).is_some_and(|(_, symbol)| refs.contains(symbol)) {
+            return None;
+        }
+        Some(format!("(uint32_t){text}"))
+    }
+
     fn callee<'a>(&'a self, target: &'a str, refs: &HashSet<String>) -> &'a str {
         if refs.is_empty() || refs.contains(target) {
             return target;
@@ -364,6 +378,10 @@ impl Translator {
                     i += 1;
                 }
                 let token = &source[start..i];
+                if let Some(text) = self.literal_at(token, refs) {
+                    out.push_str(&text);
+                    continue;
+                }
                 match self.address_constant(token, own) {
                     Some((text, Reference::Data(symbol))) => {
                         bases.insert(symbol);
@@ -519,6 +537,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
     let wants_prototypes = project.seed_variants.iter().flatten().any(|t| t == "prototypes");
     let prototypes =
         if wants_prototypes { load_prototypes(&seeds, &names, jobs) } else { HashMap::new() };
+    let strings = load_strings(&seeds.dir);
     let translator = Translator {
         names,
         by_address,
@@ -527,7 +546,12 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         header: project.seed_header.clone(),
         prototypes,
         thunks: load_thunks(project, &entries),
-        strings: load_strings(&seeds.dir),
+        literals: strings
+            .iter()
+            .filter(|(text, _)| text.is_ascii())
+            .flat_map(|(text, list)| list.iter().map(move |a| (*a, text.clone())))
+            .collect(),
+        strings,
     };
     std::fs::create_dir_all(&project.seed_work)?;
     for (dir, _) in &project.variants {
