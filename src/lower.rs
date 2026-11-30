@@ -401,6 +401,30 @@ fn flip_type(text: &str, site: usize) -> String {
         .into_owned()
 }
 
+static NARROWED_FIELD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(u?)int32_t (f0x[0-9a-f]+_64);").unwrap());
+
+pub fn wide64_moves(text: &str) -> Vec<String> {
+    let count = NARROWED_FIELD.find_iter(text).count();
+    if count == 0 {
+        return Vec::new();
+    }
+    std::iter::once("wide64".to_string())
+        .chain((0..count).filter(|_| count > 1).map(|i| format!("wide64@{i}")))
+        .collect()
+}
+
+fn widen_field(text: &str, site: Option<usize>) -> String {
+    let mut n = 0;
+    NARROWED_FIELD
+        .replace_all(text, |c: &Captures| {
+            let here = site.is_none_or(|s| s == n);
+            n += 1;
+            if here { format!("{}int64_t {};", &c[1], &c[2]) } else { c[0].to_string() }
+        })
+        .into_owned()
+}
+
 fn narrow_type(text: &str, site: usize) -> String {
     let mut n = 0;
     WIDE_INT
@@ -856,6 +880,7 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend(hoist_sites(text, true).into_iter().map(|i| format!("hoist@{i}")));
     out.extend(hoist_sites(text, false).into_iter().map(|i| format!("hoistelse@{i}")));
     out.extend((0..lift_sites(text).len()).map(|i| format!("lift@{i}")));
+    out.extend((0..NARROWED_FIELD.find_iter(text).count()).map(|i| format!("wide64@{i}")));
     out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
     out.extend((0..likely_calls(text).len()).map(|i| format!("cut@{i}")));
     out.extend((0..growable(text).len()).flat_map(|i| [format!("grow@{i}"), format!("grow2@{i}")]));
@@ -2196,6 +2221,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
     for t in ordered {
         text = match t.as_str() {
             "narrow" => WIDE_INT.replace_all(&text, "${1}int32_$2").into_owned(),
+            "wide64" => widen_field(&text, None),
             "float" => DOUBLE.replace_all(&text, "float$1").into_owned(),
             "signed" => UNSIGNED_WORD.replace_all(&text, "int32_$1").into_owned(),
             "cmp-up" => shift_compare(&text, true),
@@ -2252,6 +2278,10 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             other if other.starts_with("pre@") => match other[4..].parse() {
                 Ok(site) => preload(&text, site, false),
                 Err(_) => bail!("bad preload site {other:?}"),
+            },
+            other if other.starts_with("wide64@") => match other[7..].parse() {
+                Ok(i) => widen_field(&text, Some(i)),
+                Err(_) => bail!("bad wide64 site {other:?}"),
             },
             other if other.starts_with("lift@") => match other[5..].parse() {
                 Ok(i) => lift(&text, i),
@@ -2604,6 +2634,16 @@ mod tests {
                 .unwrap()
                 .contains("v3 = fn_8258FBE8(v4, (uint32_t)a3);")
         );
+    }
+
+    #[test]
+    fn wide64_restores_narrowed_fields() {
+        let text = "struct s {\n    uint32_t f0x0_64;\n    uint32_t f0x8_32;\n    int32_t f0x10_64;\n};\nvoid f(struct s *a1)\n{\n}\n";
+        assert_eq!(
+            apply(text, &["wide64@1".to_string()]).unwrap(),
+            "struct s {\n    uint32_t f0x0_64;\n    uint32_t f0x8_32;\n    int64_t f0x10_64;\n};\nvoid f(struct s *a1)\n{\n}\n"
+        );
+        assert!(apply(text, &["wide64".to_string()]).unwrap().contains("uint64_t f0x0_64;"));
     }
 
     #[test]
