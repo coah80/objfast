@@ -456,6 +456,46 @@ pub fn struct_out(text: &str, site: usize) -> String {
     )
 }
 
+static OFFSET_NULL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^([ \t]*)if \((\(?(?:\(\w+\))?)(v\d+)(\)?) != -(\d+|0x[0-9a-f]+)\) \{$")
+        .unwrap()
+});
+
+fn offset_null_sites(text: &str) -> Vec<(usize, usize, String, String)> {
+    OFFSET_NULL
+        .captures_iter(text)
+        .filter_map(|c| {
+            let m = c.get(0).unwrap();
+            let (var, k) = (c[3].to_string(), c[5].to_string());
+            let shifted =
+                Regex::new(&format!(r"\b{} \+ {}\b", regex::escape(&var), regex::escape(&k)))
+                    .unwrap();
+            shifted.is_match(&text[m.end()..]).then(|| (m.start(), m.end(), var, k))
+        })
+        .collect()
+}
+
+pub fn offset_null_moves(text: &str) -> Vec<String> {
+    (0..offset_null_sites(text).len()).map(|i| format!("nullofs@{i}")).collect()
+}
+
+pub fn offset_null(text: &str, site: usize) -> String {
+    let Some((start, end, var, k)) = offset_null_sites(text).into_iter().nth(site) else {
+        return text.to_string();
+    };
+    let c = OFFSET_NULL.captures(&text[start..end]).unwrap();
+    let indent = &c[1];
+    let shifted =
+        Regex::new(&format!(r"\b{} \+ {}\b", regex::escape(&var), regex::escape(&k))).unwrap();
+    format!(
+        "{}{indent}{var} = {var} + {k};\n{indent}if ({}{var}{} != 0) {{{}",
+        &text[..start],
+        &c[2],
+        &c[4],
+        shifted.replace_all(&text[end..], var.as_str())
+    )
+}
+
 pub fn recv_moves(text: &str) -> Vec<String> {
     (0..RECEIVER.find_iter(text).count()).map(|i| format!("recv@{i}")).collect()
 }
@@ -552,6 +592,19 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("        pv1 = (void *)fn_82AC08A0((uint32_t)&local_38.f38, (uint32_t)&local_40);\n        fn_82AC0488((uint32_t)a1, pv1->f0, rol64((uint64_t)pv1->f8, 32));\n"), "{out}");
+    }
+
+    #[test]
+    fn nullofs_tests_the_shifted_pointer() {
+        let text = "uint32_t f(uint32_t a1)\n{\n    *(uint32_u *)(uint32_t)v3 = v2;\n    if (v3 != -4) {\n        v4 = g((uint32_t)v3 + 4, a1);\n    } else {\n        v4 = 0;\n    }\n    return v4;\n}\n";
+        assert_eq!(offset_null_moves(text), vec!["nullofs@0"]);
+        let out = offset_null(text, 0);
+        assert!(
+            out.contains(
+                "    v3 = v3 + 4;\n    if (v3 != 0) {\n        v4 = g((uint32_t)v3, a1);\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

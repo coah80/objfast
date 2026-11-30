@@ -888,6 +888,7 @@ pub fn sites(text: &str) -> Vec<String> {
     out.extend(crate::idioms::recv_moves(text));
     out.extend(crate::idioms::reread_moves(text));
     out.extend(crate::idioms::struct_out_moves(text));
+    out.extend(crate::idioms::offset_null_moves(text));
     out.extend(nested_call_moves(text));
     out.extend((0..load_args(text).len()).flat_map(|i| [format!("pre@{i}"), format!("pre2@{i}")]));
     out.extend((0..likely_calls(text).len()).map(|i| format!("cut@{i}")));
@@ -2392,6 +2393,10 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             other if other.starts_with("sret@") => match other[5..].parse() {
                 Ok(i) => crate::idioms::struct_out(&text, i),
                 Err(_) => bail!("bad sret site {other:?}"),
+            },
+            other if other.starts_with("nullofs@") => match other[8..].parse() {
+                Ok(i) => crate::idioms::offset_null(&text, i),
+                Err(_) => bail!("bad nullofs site {other:?}"),
             },
             other if other.starts_with("recv@") => match other[5..].parse() {
                 Ok(i) => crate::idioms::recv(&text, i),
