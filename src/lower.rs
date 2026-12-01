@@ -153,6 +153,30 @@ fn lvx_address(deref: &str) -> Option<&str> {
     (matching(deref.as_bytes(), VECTOR_DEREF.len() - 1) == Some(deref.len() - 1)).then_some(address)
 }
 
+fn vector_store(line: &str) -> Option<String> {
+    let body = line.trim_start();
+    let indent = &line[..line.len() - body.len()];
+    if !body.starts_with("*(") {
+        return None;
+    }
+    let call = &body[body.find(" = __stv")? + 3..];
+    let open = call.find('(')?;
+    let name = &call[..open];
+    let skip = match name {
+        "__stvewx_e" | "__stvehx_e" | "__stvebx_e" => 0,
+        "__stvlx_m" | "__stvrx_m" => 1,
+        _ => return None,
+    };
+    let close = matching(call.as_bytes(), open)?;
+    if call[close + 1..].trim_end() != ";" {
+        return None;
+    }
+    let args = top_level_args(&call[open + 1..close]);
+    let [value, base, index] = args.get(skip..)? else { return None };
+    let intrinsic = &name[..name.len() - 2];
+    Some(format!("{indent}{intrinsic}({value}, (void *)({base}), {index});\n"))
+}
+
 fn lower_vectors(text: &str) -> String {
     if !text.contains("uint128") {
         return text.to_string();
@@ -163,6 +187,18 @@ fn lower_vectors(text: &str) -> String {
         let offset = shift.strip_prefix("(uint128_t)(")?.strip_suffix(" & 0xf) << 3")?;
         (offset == address).then(|| format!("__lvlx((void *)({address}), 0)"))
     });
+    let text = rewrite_calls(&text, "__lvlx_q", |args| {
+        let [_, base, index] = args else { return None };
+        Some(format!("__lvlx((void *)({base}), {index})"))
+    });
+    let text = rewrite_calls(&text, "__lvrx_q", |args| {
+        let [_, base, index] = args else { return None };
+        Some(format!("__lvrx((void *)({base}), {index})"))
+    });
+    let text = text
+        .split_inclusive('\n')
+        .map(|line| vector_store(line).unwrap_or_else(|| line.to_string()))
+        .collect::<String>();
     let text = rewrite_calls(&text, "v_shuffle32x4", |args| {
         let [a, b, lanes @ ..] = args else { return None };
         let lane: u32 = lanes.first()?.parse().ok()?;
@@ -2954,6 +2990,15 @@ mod tests {
         let text = "void f(struct s *a1, uint32_t a2, int32_t a3, uint32_t a4)\n{\n    *(uint32_u *)((a2 << 2) + a1->f4) = a4;\n    a1->g[a3] = 0;\n}\n";
         let out = apply(text, &["index64".to_string()]).unwrap();
         assert!(out.starts_with("void f(struct s *a1, uint64_t a2, int64_t a3, uint32_t a4)\n"));
+    }
+
+    #[test]
+    fn vector_memory_intrinsics_lower_to_msvc_forms() {
+        let text = "void f(uint32_t a1)\n{\n    uint128_t v1;\n\n    v1 = __lvrx_q(*(uint128_u *)((a1 + 16) & 0xfffffff0), a1, 16);\n    *(uint32_u *)((a1 + 4) & 0xfffffffc) = __stvewx_e(v1, a1, 4);\n    *(uint128_u *)(a1 & 0xfffffff0) = __stvlx_m(*(uint128_u *)(a1 & 0xfffffff0), v1, a1, 0);\n}\n";
+        let out = lower_vectors(text);
+        assert!(out.contains("    v1 = __lvrx((void *)(a1), 16);\n"));
+        assert!(out.contains("    __stvewx(v1, (void *)(a1), 4);\n"));
+        assert!(out.contains("    __stvlx(v1, (void *)(a1), 0);\n"));
     }
 
     #[test]
