@@ -1374,8 +1374,10 @@ fn cast_compare(text: &str, site: usize, kind: &str) -> String {
 fn sign_tests(text: &str) -> Vec<(usize, usize, usize, usize)> {
     compares(text)
         .into_iter()
-        .filter(|&(_, le, rs, re)| {
-            &text[rs..re] == "0" && matches!(text[le..rs].trim(), ">=" | "<")
+        .filter(|&(_, le, rs, re)| match &text[rs..re] {
+            "0" => matches!(text[le..rs].trim(), ">=" | "<"),
+            "-1" => matches!(text[le..rs].trim(), ">" | "<="),
+            _ => false,
         })
         .collect()
 }
@@ -1386,7 +1388,7 @@ pub fn sign_bit_moves(text: &str) -> Vec<String> {
 
 fn sign_bit(text: &str, site: usize) -> String {
     let Some(&(ls, le, rs, re)) = sign_tests(text).get(site) else { return text.to_string() };
-    let op = if text[le..rs].trim() == ">=" { "==" } else { "!=" };
+    let op = if matches!(text[le..rs].trim(), ">=" | ">") { "==" } else { "!=" };
     format!("{}(({}) & 0x80000000) {op} 0{}", &text[..ls], &text[ls..le], &text[re..])
 }
 
@@ -1533,6 +1535,33 @@ fn widen_params(text: &str) -> String {
         rest = word.replace_all(&rest, format!("(({ty}){name})").as_str()).into_owned();
     }
     format!("{}{line}{rest}", &head[..signature])
+}
+
+static INDEX_USE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\((a\d+) << \d+\)|\[(a\d+)\]").unwrap());
+static WORD_PARAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([(,] ?)(u?)int32_t (a\d+)\b").unwrap());
+
+fn index64(text: &str) -> String {
+    let body = body_start(text);
+    let head = &text[..body];
+    let signature = head.trim_end_matches(['{', '\n']).rfind('\n').map_or(0, |i| i + 1);
+    let used: Vec<&str> = INDEX_USE
+        .captures_iter(&text[body..])
+        .filter_map(|c| c.get(1).or(c.get(2)))
+        .map(|m| m.as_str())
+        .collect();
+    if used.is_empty() {
+        return text.to_string();
+    }
+    let line = WORD_PARAM.replace_all(&head[signature..], |c: &Captures| {
+        if used.contains(&&c[3]) {
+            format!("{}{}int64_t {}", &c[1], &c[2], &c[3])
+        } else {
+            c[0].to_string()
+        }
+    });
+    format!("{}{line}{}", &head[..signature], &text[body..])
 }
 
 fn swap(text: &str, site: usize) -> String {
@@ -2324,12 +2353,13 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 36] = [
+const ORDER: [&str; 37] = [
     "shadow-param",
     "entry-params",
     "stack-params",
     "wide-args",
     "widen-params",
+    "index64",
     "float-stores",
     "plain-params",
     "copy-struct",
@@ -2396,6 +2426,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "entry-params" => entry_params(&text),
             "wide-args" => wide_args(&text),
             "widen-params" => widen_params(&text),
+            "index64" => index64(&text),
             "float-stores" => float_stores(&text),
             "plain-params" => plain_params(&text),
             "return-call" => return_call(&text),
@@ -2898,6 +2929,28 @@ mod tests {
                 .unwrap()
                 .contains("if (((a1 + a2) & 0x80000000) != 0) {")
         );
+    }
+
+    #[test]
+    fn sbit_reads_minus_one_bounds_as_sign_tests() {
+        let text = "void f(int a1)\n{\n    if (a1 <= -1) {\n        g(1);\n    }\n    if (a1 > -1) {\n        g(2);\n    }\n}\n";
+        assert!(
+            apply(text, &["sbit@0".to_string()])
+                .unwrap()
+                .contains("if (((a1) & 0x80000000) != 0) {")
+        );
+        assert!(
+            apply(text, &["sbit@1".to_string()])
+                .unwrap()
+                .contains("if (((a1) & 0x80000000) == 0) {")
+        );
+    }
+
+    #[test]
+    fn index64_widens_parameters_used_as_indexes() {
+        let text = "void f(struct s *a1, uint32_t a2, int32_t a3, uint32_t a4)\n{\n    *(uint32_u *)((a2 << 2) + a1->f4) = a4;\n    a1->g[a3] = 0;\n}\n";
+        let out = apply(text, &["index64".to_string()]).unwrap();
+        assert!(out.starts_with("void f(struct s *a1, uint64_t a2, int64_t a3, uint32_t a4)\n"));
     }
 
     #[test]
