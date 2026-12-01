@@ -98,8 +98,11 @@ pub fn lower(text: &str) -> String {
     });
     let text = lower_zero_divisor_traps(&text).into_owned();
     let text = lower_signed_compares(&text);
+    let text = VOID_ARITHMETIC.replace_all(&text, "(uint8_t *)").into_owned();
     lower_vectors(&lower_word_masks(&lower_doubled_words(&lower_carry_masks(&text))))
 }
+
+static VOID_ARITHMETIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(void \*\)").unwrap());
 
 const VECTOR_DEREF: &str = "*(uint128_u *)(";
 const LVX_MASK: &str = " & 0xfffffff0";
