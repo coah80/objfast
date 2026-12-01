@@ -31,6 +31,63 @@ static CARRY_MASK: LazyLock<Regex> =
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
 
+const SIGNED_TERM: &str = r"(?:\((?:u?int(?:8|16|32|64)_t)\))*[A-Za-z_]\w*(?:->\w+)*";
+
+static SIGNS_EQUAL_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\(\((?:\(uint32_t\))?~\(({SIGNED_TERM}) \^ ({SIGNED_TERM})\) >> 31\) \+ \(({SIGNED_TERM}) (>=|<=) ({SIGNED_TERM})\)\) & 1"
+    ))
+    .unwrap()
+});
+
+static SIGNS_EQUAL_CONSTANT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\(\((?:\(uint32_t\))?\(({SIGNED_TERM}) \^ (0x[0-9a-f]+|\d+)\) >> 31\) \+ \(({SIGNED_TERM}) (<|<=|>|>=) (0x[0-9a-f]+|\d+)\)\) & 1"
+    ))
+    .unwrap()
+});
+
+static LEADING_CASTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\((?:u?int(?:8|16|32|64)_t)\))+").unwrap());
+
+fn bare(term: &str) -> &str {
+    LEADING_CASTS.find(term).map_or(term, |m| &term[m.end()..])
+}
+
+fn lower_signed_compares(text: &str) -> String {
+    if !text.contains(">> 31) + (") {
+        return text.to_string();
+    }
+    let text = SIGNS_EQUAL_PAIR.replace_all(text, |c: &Captures| {
+        let (p, q) = (bare(&c[1]), bare(&c[2]));
+        let (l, r) =
+            if &c[4] == ">=" { (bare(&c[3]), bare(&c[5])) } else { (bare(&c[5]), bare(&c[3])) };
+        if (p == l && q == r) || (p == r && q == l) {
+            format!("((int32_t){l} < (int32_t){r})")
+        } else {
+            c[0].to_string()
+        }
+    });
+    SIGNS_EQUAL_CONSTANT
+        .replace_all(&text, |c: &Captures| {
+            let (x, y) = (bare(&c[1]), bare(&c[3]));
+            let (Some(flip), Some(k)) = (number(&c[2]), number(&c[5])) else {
+                return c[0].to_string();
+            };
+            let (pivot, op, edge) = match &c[4] {
+                "<" => (k.wrapping_sub(1), ">", k.wrapping_sub(1)),
+                "<=" => (k, ">", k),
+                ">" => (k.wrapping_add(1), "<=", k),
+                _ => (k, "<", k),
+            };
+            if x != y || (flip ^ !pivot) & 0xffff_ffff != 0 {
+                return c[0].to_string();
+            }
+            format!("((int32_t){x} {op} {})", edge as u32 as i32)
+        })
+        .into_owned()
+}
+
 pub fn lower(text: &str) -> String {
     let text = FLOAT_TO_INT.replace_all(text, |c: &Captures| {
         if c[1] == c[2] && c[1] == c[4] {
@@ -40,6 +97,7 @@ pub fn lower(text: &str) -> String {
         }
     });
     let text = lower_zero_divisor_traps(&text).into_owned();
+    let text = lower_signed_compares(&text);
     lower_vectors(&lower_word_masks(&lower_doubled_words(&lower_carry_masks(&text))))
 }
 
@@ -2506,6 +2564,30 @@ pub fn label(transforms: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_free_signed_compares_become_compares() {
+        assert_eq!(
+            lower("    return (((uint32_t)(a2 ^ 0xfffffffffffffffb) >> 31) + (a2 < 5)) & 1;\n"),
+            "    return ((int32_t)a2 > 4);\n"
+        );
+        assert_eq!(
+            lower("    return (((v2 ^ 0xffffffeb) >> 31) + (v2 <= 20)) & 1;\n"),
+            "    return ((int32_t)v2 > 20);\n"
+        );
+        assert_eq!(
+            lower("    return (((uint32_t)~(v2 ^ (uint64_t)v1) >> 31) + (v1 >= v2)) & 1;\n"),
+            "    return ((int32_t)v1 < (int32_t)v2);\n"
+        );
+        assert_eq!(
+            lower("    return (((uint32_t)(x ^ 0xfffffffe) >> 31) + (x > 0)) & 1;\n"),
+            "    return ((int32_t)x <= 0);\n"
+        );
+        assert_eq!(
+            lower("    return (((uint32_t)(x ^ 0x7) >> 31) + (x < 5)) & 1;\n"),
+            "    return (((uint32_t)(x ^ 0x7) >> 31) + (x < 5)) & 1;\n"
+        );
+    }
 
     #[test]
     fn doubled_words_become_word_masks() {
