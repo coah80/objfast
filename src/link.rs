@@ -308,24 +308,109 @@ fn make_functions(d: &mut [u8], names: &[String]) {
     }
 }
 
+fn seh_chunks(d: &[u8], parent: &str) -> Vec<Option<usize>> {
+    let Some(h) = header(d) else { return Vec::new() };
+    let Some(syms) = symbols(d, &h) else { return Vec::new() };
+    let Some((index, owner)) = syms.iter().enumerate().find_map(|(i, s)| {
+        s.as_ref().filter(|s| s.name == parent && s.section >= 1).map(|s| (i, s))
+    }) else {
+        return Vec::new();
+    };
+    let mut starts = Vec::new();
+    for number in 1..=h.sections {
+        if section_name(d, &h, number).as_deref() != Some(".pdata") {
+            continue;
+        }
+        let Some(s) = section(d, &h, number) else { continue };
+        for k in 0..s.count {
+            let at = s.relocs + k * 10;
+            let (Some(offset), Some(target), Some(kind)) =
+                (u32_at(d, at), u32_at(d, at + 4), u16_at(d, at + 8))
+            else {
+                continue;
+            };
+            if kind != ADDR32 || target as usize != index {
+                continue;
+            }
+            match word(d, s.raw + offset as usize) {
+                Some(addend) if addend != 0 => starts.push(owner.value.wrapping_add(addend)),
+                _ => {}
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+        .into_iter()
+        .map(|start| {
+            syms.iter().enumerate().find_map(|(i, s)| {
+                s.as_ref()
+                    .filter(|s| {
+                        s.section == owner.section && s.value == start && s.name.starts_with('$')
+                    })
+                    .map(|_| i)
+            })
+        })
+        .collect()
+}
+
+pub fn seh_layout(
+    dir: &std::path::Path,
+    base: &[u8],
+    symbol: &str,
+) -> Option<(String, Vec<String>)> {
+    let h = header(base)?;
+    let syms = symbols(base, &h)?;
+    syms.iter().flatten().filter(|s| s.section >= 1).find_map(|owner| {
+        let address = address_in_name(&owner.name)?;
+        let count = seh_chunks(base, &owner.name).len();
+        if count == 0 {
+            return None;
+        }
+        let all = functions_in(dir);
+        let at = all.binary_search(&address).ok()?;
+        let funclets: Vec<String> =
+            all[at + 1..].iter().take(count).map(|a| format!("fn_{a:08X}")).collect();
+        (owner.name == symbol || funclets.iter().any(|f| f == symbol))
+            .then(|| (owner.name.clone(), funclets))
+    })
+}
+
 pub fn prepare_base(base: &[u8], parent: Option<&str>, funclets: &[String]) -> Vec<u8> {
     let mut names = aliases(base);
     let mut renamed = Vec::new();
+    let mut labels: Vec<(usize, String)> = Vec::new();
     if let Some(parent) = parent {
         let own = names
             .iter()
             .find(|(_, to)| to.as_slice() == parent.as_bytes())
             .map(|(from, _)| String::from_utf8_lossy(from).into_owned())
             .unwrap_or_else(|| parent.to_string());
-        for (from, to) in unwinds(base, &own).into_iter().zip(funclets) {
+        let unwound = unwinds(base, &own);
+        if unwound.is_empty() {
+            for (at, to) in seh_chunks(base, &own).into_iter().zip(funclets) {
+                if let Some(at) = at {
+                    labels.push((at, to.clone()));
+                    renamed.push(to.clone());
+                }
+            }
+        }
+        for (from, to) in unwound.into_iter().zip(funclets) {
             names.insert(from.into_bytes(), to.as_bytes().to_vec());
             renamed.push(to.clone());
         }
     }
-    if names.is_empty() {
+    if names.is_empty() && labels.is_empty() {
         return base.to_vec();
     }
-    let mut out = crate::carve::rename(base, &names).unwrap_or_else(|_| base.to_vec());
+    let mut out = crate::carve::rename_with(base, |i, name| {
+        labels
+            .iter()
+            .find(|(at, _)| *at == i)
+            .map(|(_, to)| to.as_bytes().to_vec())
+            .or_else(|| names.get(name).cloned())
+    })
+    .unwrap_or_else(|_| base.to_vec());
     make_functions(&mut out, &renamed);
     out
 }

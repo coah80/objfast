@@ -111,7 +111,14 @@ pub fn diff(
     let mut base_raw = read(base)?;
     let folds = folds(target, base, &base_raw);
     let funclet = crate::link::is_funclet(&target_raw, symbol);
-    if funclet || crate::link::has_unwinds(&base_raw) {
+    let unwinds = crate::link::has_unwinds(&base_raw);
+    let seh = target
+        .parent()
+        .filter(|_| !unwinds)
+        .and_then(|dir| crate::link::seh_layout(dir, &base_raw, symbol));
+    if let Some((parent, funclets)) = seh {
+        base_raw = crate::link::prepare_base(&base_raw, Some(&parent), &funclets);
+    } else if funclet || unwinds {
         let layout = target.parent().and_then(|dir| crate::link::eh_layout(dir, symbol));
         let (parent, funclets) = layout.unwrap_or_default();
         base_raw = crate::link::prepare_base(&base_raw, Some(&parent), &funclets);

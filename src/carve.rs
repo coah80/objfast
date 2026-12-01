@@ -389,6 +389,10 @@ pub fn read_target(input: &Path, names: Option<&Names>) -> Result<Vec<u8>> {
 }
 
 pub fn rename(data: &[u8], names: &Names) -> Result<Vec<u8>> {
+    rename_with(data, |_, name| names.get(name).cloned())
+}
+
+pub fn rename_with(data: &[u8], pick: impl Fn(usize, &[u8]) -> Option<Vec<u8>>) -> Result<Vec<u8>> {
     if data.len() < 20 {
         bail!("too short for COFF");
     }
@@ -406,7 +410,8 @@ pub fn rename(data: &[u8], names: &Names) -> Result<Vec<u8>> {
     while i < nsym {
         let o = symptr + 18 * i;
         let name = read_name(&data[o..o + 8], &data[table..strings_end]);
-        if let Some(new) = names.get(&name) {
+        if let Some(new) = pick(i, &name) {
+            let new = new.as_slice();
             let mut raw = [0u8; 8];
             if new.len() <= 8 {
                 raw[..new.len()].copy_from_slice(new);
