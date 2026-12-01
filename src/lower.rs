@@ -2477,7 +2477,7 @@ fn void_result(text: &str) -> String {
 
 static DOUBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdouble(_u)?\b").unwrap());
 
-const ORDER: [&str; 37] = [
+const ORDER: [&str; 38] = [
     "shadow-param",
     "entry-params",
     "stack-params",
@@ -2487,6 +2487,7 @@ const ORDER: [&str; 37] = [
     "float-stores",
     "plain-params",
     "copy-struct",
+    "fill",
     "counted",
     "counted-u",
     "upcount",
@@ -2555,6 +2556,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "plain-params" => plain_params(&text),
             "return-call" => return_call(&text),
             "copy-struct" => crate::loops::copy_structs(&text),
+            "fill" => crate::loops::fill(&text),
             "undef32" => crate::idioms::undef32(&text),
             "sgn" => crate::idioms::sign_shift(&text),
             "mod" => crate::idioms::modulo(&text),

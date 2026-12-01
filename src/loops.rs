@@ -6,9 +6,16 @@ static WHILE_NONZERO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\} while \((?:\((?:u?int(?:32|64)_t)\))?(\w+) != 0\);$").unwrap()
 });
 static STEP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\w+) = (?:\(void \*\)\(\(uint32_t\)(\w+) ([+-]) (\d+)\)|(\w+) ([+-]) (\d+));$")
+    Regex::new(
+        r"^(\w+) = (?:\((?:const )?\w+ \*+\)\(\(u?int32_t\)(\w+) ([+-]) (\d+)\)|(?:\(u?int32_t\))?(\w+) ([+-]) (\d+));$",
+    )
+    .unwrap()
+});
+static FILL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\*\((u?int(?:8|16|32|64)_[tu]|float_u|double_u) \*\)(?:\(u?int32_t\))?(\w+) = (0|0x0|0\.0f?|-1|0xff|0xffff|0xffffffff|0xffffffffffffffff);$")
         .unwrap()
 });
+const MEMSET: &str = "void *memset(void *, int, unsigned int);";
 static ASSIGNED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(\w+) (?:[-+*/&|^]|<<|>>)?= ").unwrap());
 static COPY: LazyLock<Regex> = LazyLock::new(|| {
@@ -288,6 +295,70 @@ pub fn copy_structs(text: &str) -> String {
     out
 }
 
+pub fn fill(text: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut used = false;
+    let mut open = lines.len();
+    while open > 0 {
+        open -= 1;
+        let Some(found) = find_counted(&lines, open) else { continue };
+        let Some(count) = number(&found.count) else { continue };
+        let body: Vec<usize> = (found.open + 1..found.close - 1).collect();
+        if body.len() != 2 || found.steps.len() != 1 {
+            continue;
+        }
+        let step = &found.steps[0];
+        let Some(store) = body.iter().find(|j| **j != step.line) else { continue };
+        let Some(c) = FILL.captures(lines[*store].trim()) else { continue };
+        if c[2] != step.name {
+            continue;
+        }
+        let ty = &c[1];
+        let width: i64 = match ty {
+            "float_u" => 4,
+            "double_u" => 8,
+            _ => {
+                let digits: String = ty.chars().filter(char::is_ascii_digit).collect();
+                digits.parse::<i64>().unwrap_or(0) / 8
+            }
+        };
+        if width == 0 || step.delta != width {
+            continue;
+        }
+        let word = match width {
+            1 => "uint8_t",
+            2 => "uint16_t",
+            4 => "uint32_t",
+            _ => "uint64_t",
+        };
+        let byte = if c[3].starts_with("-1") || c[3].starts_with("0xff") { "0xff" } else { "0" };
+        let first = if step.line < *store { width } else { 0 };
+        let at = if first == 0 {
+            format!("({word} *){}", step.name)
+        } else {
+            format!("({word} *)((uint8_t *){} + {first})", step.name)
+        };
+        let ind = " ".repeat(indent(&lines[found.open]));
+        let bytes = count * width as u64;
+        lines.splice(found.open..=found.close, [format!("{ind}memset({at}, {byte}, {bytes});")]);
+        lines.remove(found.init);
+        used = true;
+        open = open.min(lines.len());
+    }
+    if !used {
+        return text.to_string();
+    }
+    if !lines.iter().any(|l| l.contains("memset(void *")) {
+        let body = lines.iter().position(|l| l.trim_end() == "{").unwrap_or(0);
+        lines.insert(body.saturating_sub(1), MEMSET.to_string());
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 fn number(text: &str) -> Option<u64> {
     match text.strip_prefix("0x") {
         Some(hex) => u64::from_str_radix(hex, 16).ok(),
@@ -440,6 +511,24 @@ mod tests {
         assert_eq!(
             copy_structs(text),
             "typedef struct { uint32_t w[6]; } copy_uint32_6;\nuint32_t f(void *a1, uint32_t v1)\n{\n    void *v2, *v3;\n    uint32_t v4;\n\n    v2 = a1;\n    v3 = (void *)(uint32_t)v1;\n    *(copy_uint32_6 *)((uint32_t)v3 + 4) = *(copy_uint32_6 *)((uint32_t)v2 + 4);\n    return v1;\n}\n"
+        );
+    }
+
+    #[test]
+    fn word_fills_become_memsets() {
+        let text = "void f(void *a1)\n{\n    void *v1;\n    uint64_t v2;\n\n    v1 = (uint8_t *)((uint32_t)a1 - 8);\n    v2 = 6;\n    do {\n        v1 = (uint8_t *)((uint32_t)v1 + 8);\n        *(uint64_u *)v1 = 0;\n        v2 = v2 - 1;\n    } while (v2 != 0);\n    return;\n}\n";
+        assert_eq!(
+            fill(text),
+            "void *memset(void *, int, unsigned int);\nvoid f(void *a1)\n{\n    void *v1;\n    uint64_t v2;\n\n    v1 = (uint8_t *)((uint32_t)a1 - 8);\n    memset((uint64_t *)((uint8_t *)v1 + 8), 0, 48);\n    return;\n}\n"
+        );
+    }
+
+    #[test]
+    fn typed_pointer_steps_index_too() {
+        let text = "void f(void *a1)\n{\n    void *v2;\n    uint64_t v3;\n\n    v2 = (uint8_t *)((uint32_t)a1 - 4);\n    v3 = 11;\n    do {\n        v2 = (uint8_t *)((uint32_t)v2 + 4);\n        *(uint32_u *)v2 = 0;\n        v3 = v3 - 1;\n    } while (v3 != 0);\n}\n";
+        assert_eq!(
+            counted(text, false),
+            "void f(void *a1)\n{\n    int32_t i1;\n    void *v2;\n    uint64_t v3;\n\n    v2 = (uint8_t *)((uint32_t)a1 - 4);\n    for (i1 = 0; i1 < 11; i1++) {\n        *(uint32_u *)((uint32_t)v2 + 4 + i1 * 4) = 0;\n    }\n}\n"
         );
     }
 
