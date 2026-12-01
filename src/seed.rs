@@ -626,21 +626,28 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
         Some(path) => load_resume(project, path)?,
         None => HashMap::new(),
     };
-    let plan = Plan { moves: &moves, resume: &resume, from: &from };
+    let idle = AtomicUsize::new(0);
+    let workers = jobs.max(1);
+    let plan = Plan { moves: &moves, resume: &resume, from: &from, idle: &idle, workers };
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(todo.len()));
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::new();
-        for worker in 0..jobs.max(1) {
+        for worker in 0..workers {
             let (next, results, todo, translator, seeds, plan) =
                 (&next, &results, &todo, &translator, &seeds, &plan);
             handles.push(scope.spawn(move || -> Result<()> {
+                let size = |start: usize| ((todo.len() - start) / (2 * workers)).clamp(1, BATCH);
                 loop {
-                    let start = next.fetch_add(BATCH, Ordering::Relaxed);
-                    if start >= todo.len() {
+                    let claimed =
+                        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |start| {
+                            (start < todo.len()).then(|| start + size(start))
+                        });
+                    let Ok(start) = claimed else {
+                        plan.idle.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
-                    }
-                    let chunk = &todo[start..(start + BATCH).min(todo.len())];
+                    };
+                    let chunk = &todo[start..start + size(start)];
                     let rows = seed_batch(project, translator, seeds, chunk, worker, plan)?;
                     results.lock().unwrap().extend(rows);
                 }
@@ -702,6 +709,7 @@ pub fn run(project: &Project, args: &[String]) -> Result<i32> {
 }
 
 const BATCH: usize = 32;
+const PER_COMPILE: usize = 96;
 
 struct Best {
     percent: f32,
@@ -728,14 +736,15 @@ struct Batch<'p> {
     project: &'p Project,
     worker: usize,
     work: PathBuf,
+    idle: &'p AtomicUsize,
+    workers: usize,
 }
 
 impl Batch<'_> {
     fn run(&self, jobs: &mut [Job<'_>], attempts: Vec<Attempt>, flags: usize) -> Result<bool> {
         let project = self.project;
         let (dir, flag_list) = &project.variants[flags];
-        let mut slots: Vec<Vec<(usize, Vec<String>, String)>> = Vec::new();
-        let mut per_job: HashMap<usize, usize> = HashMap::new();
+        let mut queued: Vec<(usize, Vec<String>, String)> = Vec::new();
         for a in attempts {
             let job = &mut jobs[a.job];
             if job.matched.is_some() {
@@ -745,58 +754,91 @@ impl Batch<'_> {
             if !job.tried.insert((flags, text.clone())) {
                 continue;
             }
-            let slot = per_job.entry(a.job).or_default();
-            if slots.len() <= *slot {
-                slots.push(Vec::new());
-            }
-            slots[*slot].push((a.job, a.transforms, text));
-            *slot += 1;
+            queued.push((a.job, a.transforms, text));
         }
+        if queued.is_empty() {
+            return Ok(false);
+        }
+        let src_dir = self.work.join("try");
+        std::fs::create_dir_all(&src_dir)?;
+        let mut srcs = Vec::with_capacity(queued.len());
+        for (k, (j, _, text)) in queued.iter().enumerate() {
+            let src = src_dir.join(format!("{}_{k}.c", jobs[*j].name));
+            std::fs::write(&src, text)?;
+            srcs.push(src);
+        }
+        let objs = self.compile_spread(&srcs, flag_list)?;
         let quiet = Options { context: None, json: false };
         let mut improved = false;
-        for (k, slot) in slots.into_iter().enumerate() {
-            let src_dir = self.work.join(format!("src{k}"));
-            std::fs::create_dir_all(&src_dir)?;
-            let mut srcs = Vec::with_capacity(slot.len());
-            for (j, _, text) in &slot {
-                let src = src_dir.join(format!("{}.c", jobs[*j].name));
-                std::fs::write(&src, text)?;
-                srcs.push(src);
-            }
-            let objs =
-                project.compile_many(&srcs, &self.work.join("obj"), self.worker, flag_list)?;
-            for (((j, transforms, text), obj), src) in slot.into_iter().zip(objs).zip(&srcs) {
-                let _ = std::fs::remove_file(src);
-                let job = &mut jobs[j];
-                let obj = match obj {
-                    Ok(obj) => obj,
-                    Err(log) => {
-                        job.first_error.get_or_insert(log);
-                        continue;
-                    }
-                };
-                let target = project.targets.join(format!("{}.obj", job.name));
-                let result = diff::diff(&target, &obj, job.name, None, &quiet);
-                let _ = std::fs::remove_file(&obj);
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        job.first_error.get_or_insert(format!("{error:#}"));
-                        continue;
-                    }
-                };
-                let label = format!("{}\t{}", flag_list.join(" "), lower::label(&transforms));
-                if result.exact {
-                    std::fs::write(dir.join(format!("{}.c", job.name)), &text)?;
-                    job.matched = Some(format!("100.00\t{label}"));
-                    improved = true;
-                } else if job.best.as_ref().is_none_or(|b| result.percent > b.percent) {
-                    job.best = Some(Best { percent: result.percent, transforms, flags, text });
-                    improved = true;
+        for (((j, transforms, text), obj), src) in queued.into_iter().zip(objs).zip(&srcs) {
+            let _ = std::fs::remove_file(src);
+            let job = &mut jobs[j];
+            let obj = match obj {
+                Ok(obj) => obj,
+                Err(log) => {
+                    job.first_error.get_or_insert(log);
+                    continue;
                 }
+            };
+            if job.matched.is_some() {
+                let _ = std::fs::remove_file(&obj);
+                continue;
+            }
+            let target = project.targets.join(format!("{}.obj", job.name));
+            let result = diff::diff(&target, &obj, job.name, None, &quiet);
+            let _ = std::fs::remove_file(&obj);
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    job.first_error.get_or_insert(format!("{error:#}"));
+                    continue;
+                }
+            };
+            let label = format!("{}\t{}", flag_list.join(" "), lower::label(&transforms));
+            if result.exact {
+                std::fs::write(dir.join(format!("{}.c", job.name)), &text)?;
+                job.matched = Some(format!("100.00\t{label}"));
+                improved = true;
+            } else if job.best.as_ref().is_none_or(|b| result.percent > b.percent) {
+                job.best = Some(Best { percent: result.percent, transforms, flags, text });
+                improved = true;
             }
         }
         Ok(improved)
+    }
+
+    fn compile_spread(
+        &self,
+        srcs: &[PathBuf],
+        flags: &[String],
+    ) -> Result<Vec<std::result::Result<PathBuf, String>>> {
+        let threads = (1 + self.idle.load(Ordering::Relaxed)).min(srcs.len()).max(1);
+        let parts = srcs.len().div_ceil(PER_COMPILE).max(threads);
+        let chunks: Vec<&[PathBuf]> = srcs.chunks(srcs.len().div_ceil(parts)).collect();
+        let out = self.work.join("obj");
+        let mut objs = vec![Vec::new(); chunks.len()];
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = (0..threads)
+                .map(|t| {
+                    let (chunks, out) = (&chunks, &out);
+                    scope.spawn(move || -> Result<Vec<(usize, Vec<_>)>> {
+                        let id = self.worker + t * self.workers;
+                        let mut done = Vec::new();
+                        for (c, chunk) in chunks.iter().enumerate().skip(t).step_by(threads) {
+                            done.push((c, self.project.compile_many(chunk, out, id, flags)?));
+                        }
+                        Ok(done)
+                    })
+                })
+                .collect();
+            for h in handles {
+                for (c, r) in h.join().map_err(|_| anyhow!("a compile thread panicked"))?? {
+                    objs[c] = r;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(objs.into_iter().flatten().collect())
     }
 }
 
@@ -804,6 +846,8 @@ struct Plan<'a> {
     moves: &'a [String],
     resume: &'a HashMap<String, (usize, Vec<String>)>,
     from: &'a HashMap<String, PathBuf>,
+    idle: &'a AtomicUsize,
+    workers: usize,
 }
 
 fn ready_sources(dir: &Path, out: &mut HashMap<String, PathBuf>) -> Result<()> {
@@ -879,7 +923,13 @@ fn seed_batch(
             matched: None,
         });
     }
-    let batch = Batch { project, worker, work: project.seed_work.join(format!(".batch-{worker}")) };
+    let batch = Batch {
+        project,
+        worker,
+        work: project.seed_work.join(format!(".batch-{worker}")),
+        idle: plan.idle,
+        workers: plan.workers,
+    };
     let mut first: BTreeMap<usize, Vec<Attempt>> = BTreeMap::new();
     for (job, j) in jobs.iter().enumerate() {
         let resumed = plan.resume.get(j.name).map(|(_, transforms)| transforms);
