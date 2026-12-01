@@ -520,7 +520,8 @@ struct Translated {
 impl Translated {
     fn text(&self, transforms: &[String]) -> Result<String> {
         let with_prototypes = transforms.iter().any(|t| t == "prototypes");
-        let rest: Vec<String> = transforms.iter().filter(|t| *t != "prototypes").cloned().collect();
+        let rest: Vec<String> =
+            transforms.iter().filter(|t| *t != "prototypes" && *t != "tu").cloned().collect();
         let mut text = self.head.clone();
         if with_prototypes {
             text.push_str(&self.prototypes);
@@ -528,6 +529,55 @@ impl Translated {
         text.push_str(&self.body);
         lower::apply(&lower::lower(&text), &rest)
     }
+}
+
+static CALLED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(fn_[0-9A-F]{8})\(").unwrap());
+static INCLUDED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?m)^#include "(?:[\w./]*/)?(fn_[0-9A-F]{8})\.c""#).unwrap());
+
+fn same_tu(text: &str, own: &str, dir: &Path) -> String {
+    let mut called: Vec<String> =
+        CALLED.captures_iter(text).map(|c| c[1].to_string()).filter(|n| n != own).collect();
+    called.sort();
+    called.dedup();
+    let mut covered = BTreeSet::new();
+    let mut direct = Vec::new();
+    for name in &called {
+        let Ok(source) = std::fs::read_to_string(dir.join(format!("{name}.c"))) else { continue };
+        if source.trim_start().starts_with("#include \"fn_") {
+            continue;
+        }
+        covered.extend(INCLUDED.captures_iter(&source).map(|c| c[1].to_string()));
+        direct.push(name.clone());
+    }
+    direct.retain(|n| !covered.contains(n));
+    if direct.is_empty() || covered.contains(own) {
+        return text.to_string();
+    }
+    covered.extend(direct.iter().cloned());
+    let mut head = String::new();
+    for name in &direct {
+        let _ = write!(
+            head,
+            "#pragma auto_inline(off)\n#include \"{name}.c\"\n#pragma auto_inline(on)\n"
+        );
+    }
+    let mut out = String::with_capacity(text.len() + head.len());
+    let mut placed = false;
+    for line in text.split_inclusive('\n') {
+        let prototype = !line.starts_with([' ', '\t'])
+            && line.trim_end().ends_with(");")
+            && CALLED.captures_iter(line).any(|c| covered.contains(&c[1]));
+        if prototype {
+            continue;
+        }
+        out.push_str(line);
+        if !placed && line.starts_with("#include") {
+            out.push_str(&head);
+            placed = true;
+        }
+    }
+    if placed { out } else { head + &out }
 }
 
 pub fn run(project: &Project, args: &[String]) -> Result<i32> {
@@ -751,7 +801,10 @@ impl Batch<'_> {
             if job.matched.is_some() {
                 continue;
             }
-            let text = job.translated.text(&a.transforms)?;
+            let mut text = job.translated.text(&a.transforms)?;
+            if a.transforms.iter().any(|t| t == "tu") {
+                text = same_tu(&text, job.name, dir);
+            }
             if !job.tried.insert((flags, text.clone())) {
                 continue;
             }
@@ -768,7 +821,13 @@ impl Batch<'_> {
             std::fs::write(&src, text)?;
             srcs.push(src);
         }
-        let objs = self.compile_spread(&srcs, flag_list)?;
+        let mut used_flags = flag_list.clone();
+        if queued.iter().any(|(_, t, _)| t.iter().any(|x| x == "tu"))
+            && let Ok(rel) = dir.strip_prefix(&project.root)
+        {
+            used_flags.push(format!("/I{}", rel.display()));
+        }
+        let objs = self.compile_spread(&srcs, &used_flags)?;
         let quiet = Options { context: None, json: false };
         let mut improved = false;
         for (((j, transforms, text), obj), src) in queued.into_iter().zip(objs).zip(&srcs) {
