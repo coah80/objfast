@@ -512,6 +512,92 @@ pub fn recv(text: &str, site: usize) -> String {
     format!("{}{}{}", &text[..end], arg, &text[end..])
 }
 
+static OUT_R3: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([ \t]*)(\S.*?)(?:, )?/\*out r3\*/ &(v\d+)\)((?: /\* likely \*/)?;)$").unwrap()
+});
+
+fn indent_of(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
+fn plain_statement(line: &str) -> bool {
+    let t = line.trim();
+    t.ends_with(';') && !t.contains('{') && !t.contains('}') && !t.starts_with("return")
+}
+
+pub fn out_result(text: &str, inline: bool) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(c) = OUT_R3.captures(&lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let (indent, call, var, tail) =
+            (c[1].to_string(), c[2].to_string(), c[3].to_string(), c[4].to_string());
+        if call.contains(" = ") && !call.starts_with('(') {
+            i += 1;
+            continue;
+        }
+        lines[i] = format!("{indent}{var} = {call}){tail}");
+        let mut moved = Vec::new();
+        let mut j = i;
+        while j > 0 && i - j < 3 {
+            let prev = &lines[j - 1];
+            if indent_of(prev) != indent || !plain_statement(prev) {
+                break;
+            }
+            j -= 1;
+            if mentions(prev, &var) > 0 && assigned(prev, &var) == 0 {
+                moved.push(j);
+            }
+        }
+        let mut at = i;
+        for &k in &moved {
+            let line = lines.remove(k);
+            at -= 1;
+            lines.insert(at + 1, line);
+        }
+        i = at + 1;
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    if inline { inline_results(&out) } else { out }
+}
+
+fn inline_results(text: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let body = text[..body_start(text)].lines().count();
+    let mut i = body;
+    while i + 1 < lines.len() {
+        let Some(c) = ASSIGN.captures(lines[i].trim()) else {
+            i += 1;
+            continue;
+        };
+        let (var, value) = (c[1].to_string(), c[2].to_string());
+        let next = lines[i + 1].trim().to_string();
+        let use_at = next.rfind(&format!(" = {var};"));
+        let total: usize =
+            lines[body..].iter().filter(|l| !DECL.is_match(l)).map(|l| mentions(l, &var)).sum();
+        if !value.contains('(') || use_at.is_none() || total != 2 || mentions(&next, &var) != 1 {
+            i += 1;
+            continue;
+        }
+        let indent = indent_of(&lines[i]).to_string();
+        let lhs = &next[..use_at.unwrap()];
+        lines[i] = format!("{indent}{lhs} = {value};");
+        lines.remove(i + 1);
+        i += 1;
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,5 +699,20 @@ mod tests {
         assert_eq!(recv_moves(text), vec!["recv@0", "recv@1"]);
         assert!(recv(text, 0).contains("(v3->f0x0_32 + 504))((int32_t)v3)"));
         assert!(recv(text, 1).contains("(uint32_t)a1 + 8))(a1);"));
+    }
+
+    #[test]
+    fn out_result_assigns_and_reorders() {
+        let text = "void f(struct s *a1)\n{\n    uint32_t v6, v7;\n\n    v6 = g();\n    if (v6 != 0) {\n        a1->f0x24_32 = v7;\n        a1->f0x24_32 = v6;\n        h(v6, 1, 0, /*out r3*/ &v7);\n    }\n}\n";
+        let out = out_result(text, false);
+        assert!(out.contains(
+            "        a1->f0x24_32 = v6;\n        v7 = h(v6, 1, 0);\n        a1->f0x24_32 = v7;\n"
+        ));
+        let out = out_result(text, true);
+        assert!(
+            out.contains("        a1->f0x24_32 = v6;\n        a1->f0x24_32 = h(v6, 1, 0);\n    }")
+        );
+        let lone = "    k(/*out r3*/ &v2) /* likely */;\n";
+        assert_eq!(out_result(lone, false), "    v2 = k() /* likely */;\n");
     }
 }

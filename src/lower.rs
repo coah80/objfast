@@ -2346,6 +2346,8 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
             "sgn" => crate::idioms::sign_shift(&text),
             "mod" => crate::idioms::modulo(&text),
             "forbreak" => crate::idioms::for_break(&text),
+            "outr3" => crate::idioms::out_result(&text, false),
+            "outr3i" => crate::idioms::out_result(&text, true),
             "counted" => crate::loops::counted(&text, false),
             "counted-u" => crate::loops::counted(&text, true),
             "upcount" => crate::loops::upcount(&text, false),
