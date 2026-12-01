@@ -2,7 +2,7 @@
 
 objfast is a command-line tool for matching decompilation, built on objdiff's diff engine. It compiles your C for one function, diffs it against the original in about 20 ms, and keeps a work queue so people or AI agents can match thousands of functions in parallel.
 
-It uses `objdiff-core` unchanged, so a function that objfast reports as matching is one objdiff reports as matching. What it adds is speed and a loop around the diff:
+It depends on the published [`objdiff-core`](https://crates.io/crates/objdiff-core) crate, unchanged, so a function that objfast reports as matching is one objdiff reports as matching. What it adds is speed and a loop around the diff:
 
 | Step | Usual setup | objfast |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ Measured on an Xbox 360 game of 54,000 functions with the Xbox 360 SDK compiler 
 ## Install
 
 1. Install Rust (1.88 or newer).
-1. Run `cargo build --release -p objfast` in this repository.
+1. Run `cargo build --release` in this repository.
    - The binary is `target/release/objfast`. Put it on your `PATH` or call it by its path.
 
 ## Quick start

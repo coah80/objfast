@@ -1,14 +1,17 @@
 [package]
 name = "objfast"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Fast compile-and-diff loop for matching decompilation, built on objdiff-core"
+repository = "https://github.com/coah80/objfast"
 publish = false
 
 [dependencies]
 anyhow = "1.0"
-objdiff-core = { path = "../objdiff-core", features = ["all"] }
+objdiff-core = { version = "3.8.3", features = ["all"] }
 serde_json = "1.0"
 regex = "1"
 object = { version = "0.39.1", default-features = false, features = ["read_core", "coff", "std"] }
+
