@@ -784,6 +784,90 @@ fn remat_sites(lines: &[&str], first: usize) -> Vec<(usize, usize)> {
     out
 }
 
+fn remat_all_copies(lines: &[&str], first: usize, user: usize) -> Vec<(usize, String, String)> {
+    let assigned_once = |name: &str| {
+        let pattern = Regex::new(&format!(r"\b{name} (?:[-+*/&|^]|<<|>>)?= ")).unwrap();
+        lines[first..].iter().filter(|l| pattern.is_match(l)).count() == 1
+    };
+    let mut found: Vec<(usize, String, String)> = Vec::new();
+    let mut at = user;
+    while at > first {
+        at -= 1;
+        let Some(c) = COPY.captures(lines[at]) else { break };
+        if indent(lines[at]) != indent(lines[user]) {
+            break;
+        }
+        let (name, expr) = (c[2].to_string(), c[3].trim().to_string());
+        if !inlinable(&expr) || mentions(&expr, &name) || !expr.contains(['>', '*', '[']) {
+            continue;
+        }
+        let declaration = |l: &str| {
+            let t = l.trim();
+            t.ends_with(';')
+                && !t.contains(['=', '('])
+                && !["return", "goto", "break", "continue"].iter().any(|k| t.starts_with(k))
+        };
+        let elsewhere = lines[first..].iter().enumerate().any(|(i, l)| {
+            let i = i + first;
+            i != at && i != user && !declaration(l) && mentions(l, &name)
+        });
+        if elsewhere || !assigned_once(&name) {
+            continue;
+        }
+        let inputs: Vec<&str> = WORD.find_iter(&expr).map(|m| m.as_str()).collect();
+        let crossed = lines[at + 1..user]
+            .iter()
+            .any(|l| ASSIGNED.captures(l).is_some_and(|a| inputs.contains(&&a[1])));
+        if !crossed {
+            found.push((at, name, expr));
+        }
+    }
+    let names: Vec<String> = found.iter().map(|f| f.1.clone()).collect();
+    found.retain(|(_, _, expr)| !names.iter().any(|n| mentions(expr, n)));
+    found
+}
+
+fn remat_all_sites(lines: &[&str], first: usize) -> Vec<usize> {
+    (first + 1..lines.len())
+        .filter(|&user| is_simple(lines[user]) && COPY.is_match(lines[user - 1]))
+        .filter(|&user| {
+            let copies = remat_all_copies(lines, first, user);
+            copies.len() >= 2
+                || copies.iter().any(|(_, name, _)| {
+                    Regex::new(&format!(r"\b{name}\b")).unwrap().find_iter(lines[user]).count() >= 2
+                })
+        })
+        .collect()
+}
+
+fn remat_all(text: &str, user: usize) -> String {
+    let first = text[..body_start(text)].split_inclusive('\n').count();
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+    if user >= lines.len() {
+        return text.to_string();
+    }
+    let copies = {
+        let view: Vec<&str> = lines.iter().map(String::as_str).collect();
+        remat_all_copies(&view, first, user)
+    };
+    let mut line = lines[user].clone();
+    for (_, name, expr) in &copies {
+        let plain = expr.chars().all(|ch| ch.is_ascii_alphanumeric() || "_->.[]".contains(ch));
+        let value = if plain { expr.clone() } else { format!("({expr})") };
+        line = Regex::new(&format!(r"\b{name}\b"))
+            .unwrap()
+            .replace_all(&line, NoExpand(&value))
+            .into_owned();
+    }
+    lines[user] = line;
+    let mut drop: Vec<usize> = copies.iter().map(|c| c.0).collect();
+    drop.sort_unstable_by(|a, b| b.cmp(a));
+    for at in drop {
+        lines.remove(at);
+    }
+    lines.concat()
+}
+
 fn remat(text: &str, copy: usize, user: usize) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
     if copy >= user || user >= lines.len() {
@@ -920,6 +1004,7 @@ pub fn order_sites(text: &str) -> Vec<String> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let first = text[..body_start(text)].split_inclusive('\n').count();
     let mut out = remat_moves(text);
+    out.extend(remat_all_sites(&lines, first).into_iter().map(|u| format!("rematall@{u}")));
     out.extend(inline_candidates(text).into_iter().map(|n| format!("inline@{n}")));
     let mut run: Vec<usize> = Vec::new();
     let mut flush = |run: &mut Vec<usize>| {
@@ -2587,6 +2672,10 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Ok(count) if (1..=12).contains(&count) => float_tail(&text, count),
                 _ => bail!("bad float pad {other:?}"),
             },
+            other if other.starts_with("rematall@") => match other[9..].parse() {
+                Ok(user) => remat_all(&text, user),
+                Err(_) => bail!("bad rematall site {other:?}"),
+            },
             other if other.starts_with("remat@") => match other[6..].split_once(':') {
                 Some((copy, user)) => match (copy.parse(), user.parse()) {
                     (Ok(copy), Ok(user)) => remat(&text, copy, user),
@@ -2620,7 +2709,7 @@ pub fn apply(text: &str, transforms: &[String]) -> Result<String> {
                 Err(_) => bail!("bad type site {other:?}"),
             },
             other => bail!(
-                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, plain-params, return-call, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME, remat@A:B, fpad@K, cut@N)"
+                "unknown seed variant {other:?} (known: prototypes, copy-struct, counted, counted-u, upcount, upcount-all, widen-params, float-stores, plain-params, return-call, narrow, float, signed, cmp-up, cmp-down, return-this, chain-this, neg-const, noarg-param, drop-unused, reverse-locals, trim-args, void-ret, shadow-param, wide-args, cmp@N, scmp@N, ucmp@N, nz@N, swap@N, flip@N, nar@N, sign@NAME, move@A:B, inline@NAME, remat@A:B, rematall@N, fpad@K, cut@N)"
             ),
         };
     }
@@ -2990,6 +3079,19 @@ mod tests {
         let text = "void f(struct s *a1, uint32_t a2, int32_t a3, uint32_t a4)\n{\n    *(uint32_u *)((a2 << 2) + a1->f4) = a4;\n    a1->g[a3] = 0;\n}\n";
         let out = apply(text, &["index64".to_string()]).unwrap();
         assert!(out.starts_with("void f(struct s *a1, uint64_t a2, int64_t a3, uint32_t a4)\n"));
+    }
+
+    #[test]
+    fn rematall_inlines_load_temps_into_their_user() {
+        let text = "#include \"seed.h\"\nfloat f(struct s *v2)\n{\n    float v6, v7, v8, v9;\n\n    v6 = v2->y;\n    v7 = v2->x;\n    v8 = v2->z;\n    v9 = f32_sqrt(v7 * v7 + v6 * v6 + v8 * v8);\n    return v9;\n}\n";
+        let user = text.split_inclusive('\n').position(|l| l.contains("f32_sqrt")).unwrap();
+        assert!(order_sites(text).contains(&format!("rematall@{user}")));
+        let out = remat_all(text, user);
+        assert!(
+            out.contains("    v9 = f32_sqrt(v2->x * v2->x + v2->y * v2->y + v2->z * v2->z);\n"),
+            "{out}"
+        );
+        assert!(!out.contains("v6 = "), "{out}");
     }
 
     #[test]

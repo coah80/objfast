@@ -35,6 +35,8 @@ pub struct Project {
     pub seed_site_min: f32,
     pub seed_site_limit: usize,
     pub seed_move_limit: usize,
+    pub seed_climb_bytes: u64,
+    pub seed_climb_percent: f32,
 }
 
 fn find_root() -> Result<PathBuf> {
@@ -125,6 +127,8 @@ impl Project {
             seed_site_min: v["seed_site_min"].as_f64().map_or(0.0, |n| n as f32),
             seed_site_limit: v["seed_site_limit"].as_u64().map_or(48, |n| n as usize),
             seed_move_limit: v["seed_move_limit"].as_u64().map_or(64, |n| n as usize),
+            seed_climb_bytes: v["seed_climb_bytes"].as_u64().unwrap_or(u64::MAX),
+            seed_climb_percent: v["seed_climb_percent"].as_f64().map_or(100.0, |n| n as f32),
             root,
         })
     }

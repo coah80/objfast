@@ -720,6 +720,7 @@ struct Best {
 
 struct Job<'a> {
     name: &'a str,
+    size: u64,
     translated: Translated,
     tried: HashSet<(usize, String)>,
     best: Option<Best>,
@@ -916,6 +917,7 @@ fn seed_batch(
         };
         jobs.push(Job {
             name,
+            size: entry.size,
             translated,
             tried: HashSet::new(),
             best: None,
@@ -947,7 +949,13 @@ fn seed_batch(
     for (flags, attempts) in first {
         batch.run(&mut jobs, attempts, flags)?;
     }
-    let mut climbing: Vec<bool> = vec![true; jobs.len()];
+    let mut climbing: Vec<bool> = jobs
+        .iter()
+        .map(|job| {
+            job.size <= project.seed_climb_bytes
+                || job.best.as_ref().is_some_and(|b| b.percent >= project.seed_climb_percent)
+        })
+        .collect();
     for round in 0..project.seed_rounds {
         let round_moves = if round == 0 { plan.moves } else { project.seed_moves.as_slice() };
         let mut by_flags: BTreeMap<usize, Vec<Attempt>> = BTreeMap::new();

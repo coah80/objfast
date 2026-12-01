@@ -140,6 +140,8 @@ Every command exits 2 on bad usage or an error it cannot recover from, and print
 | `seed_site_min` | `0` | The score a function needs before `sites` and `order` moves are tried on it |
 | `seed_site_limit` | `48` | The most `sites` moves tried on one function per round |
 | `seed_move_limit` | `64` | The most `order` moves tried on one function per round |
+| `seed_climb_bytes` | none | Functions larger than this many bytes only get the starting variants, no climbing rounds, unless they reach `seed_climb_percent` |
+| `seed_climb_percent` | `100` | A larger function whose best starting variant reaches this percent climbs anyway |
 
 ### Seed moves
 
@@ -169,7 +171,7 @@ A move is one rewrite of a function's text. `seed` adds one move at a time to th
 | `drop-unused` | Unused local arrays are removed |
 | `reverse-locals` | Local arrays are declared in reverse order, which changes their stack offsets |
 | `sites` | Per-place moves: `cmp@N` flips one constant compare, `swap@N` swaps the operands of one `+ * & \| ^ == !=`, `scmp@N` and `ucmp@N` cast both sides of one compare to signed or unsigned, `nz@N` turns one `x != 0` into `x > 0` and `x == 0` into `x <= 0`, or back, `one@N` turns it into `x >= 1` or `x < 1`, `sign@NAME` changes one variable's signedness, `flip@N` changes one type, `nar@N` narrows one 64-bit integer type to 32 bits, `mask@N` turns one `x & 0xffff` or `x & 0xff` into a `uint16_t` or `uint8_t` cast, `arm@N` negates one `if` with an `else` and swaps its arms, `grow@N` and `grow2@N` add 16 or 32 bytes to one address-taken local (a struct pad, a bigger array, or a scalar wrapped in a padded struct) for frames the target has bigger with no extra code, `hoist@N` and `hoistelse@N` do `hoist-then` or `hoist-else` at one `if`, `pre@N` puts one call argument load in a temporary on the line before the call and `pre2@N` one statement earlier |
-| `order` | Per-statement moves: `move@A:B` moves the simple statement on line A to line B (within 4 lines), `inline@NAME` replaces a temporary assigned once with its expression |
+| `order` | Per-statement moves: `move@A:B` moves the simple statement on line A to line B (within 4 lines), `inline@NAME` replaces a temporary assigned once with its expression, `rematall@N` puts the expression of every load temporary used only on line N (the run of copies just above it) into that line, so the loads happen in the order the expression reads them |
 
 The order of independent statements changes which registers MSVC picks, so `order` matches functions whose only difference is register choice. Every kept file still has to compile to the exact bytes, so a move can't make a wrong match.
 
