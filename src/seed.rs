@@ -950,7 +950,17 @@ fn seed_batch(
                     moves.extend(lower::nested_call_moves(&best.text));
                 } else if m == "idioms" {
                     moves.extend(
-                        ["undef32", "sgn", "mod", "forbreak", "outr3", "outr3i"].map(String::from),
+                        [
+                            "undef32",
+                            "sgn",
+                            "mod",
+                            "forbreak",
+                            "outr3",
+                            "outr3i",
+                            "ctorret",
+                            "ctorsplit",
+                        ]
+                        .map(String::from),
                     );
                     moves.extend(crate::idioms::early_moves(&best.text));
                     moves.extend(crate::idioms::unalias_moves(&best.text));

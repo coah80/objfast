@@ -598,6 +598,57 @@ fn inline_results(text: &str) -> String {
     out
 }
 
+static CTOR_SITE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?m)^([ \t]*)if \(\(uint32_t\)(v\d+) != 0\) \{\n([ \t]+)(fn_[0-9A-F]{8})\((v\d+)((?:, [^;\n]*)?)\)",
+        r"((?: /\* likely \*/)?);\n((?:[ \t]+\*\(uint32_u \*\)\(uint32_t\)(v\d+) = [^;\n]+;\n)?)",
+        r"[ \t]*\} else \{\n[ \t]+(v\d+) = 0;\n[ \t]*\}\n"
+    ))
+    .unwrap()
+});
+
+pub fn ctor_result(text: &str, returned: bool) -> String {
+    let sites: Vec<(usize, usize)> = CTOR_SITE
+        .captures_iter(text)
+        .filter(|c| c[5] == c[2] && c[10] == c[2] && c.get(9).is_none_or(|s| s.as_str() == &c[2]))
+        .map(|c| (c.get(0).unwrap().start(), c.get(0).unwrap().end()))
+        .collect();
+    let mut out = text.to_string();
+    let mut decls = String::new();
+    let mut taken: Vec<String> = Vec::new();
+    for (start, end) in sites.into_iter().rev() {
+        let c = CTOR_SITE.captures(&out[start..end]).unwrap();
+        let (ind, var, inner, call, args, likely, store) =
+            (&c[1], &c[2], &c[3], &c[4], &c[6], &c[7], &c[8]);
+        let name = (1..)
+            .map(|i| format!("p{i}"))
+            .find(|n| mentions(&out, n) == 0 && !taken.contains(n))
+            .unwrap();
+        taken.push(name.clone());
+        let ty = local_type(&out, var)
+            .map(|(_, _, t)| t.split('\0').next().unwrap_or("uint32_t").to_string())
+            .unwrap_or_else(|| "uint32_t".to_string());
+        let body = if returned {
+            format!("{inner}{name} = {call}({var}{args}){likely};\n{store}")
+        } else {
+            format!("{inner}{call}({var}{args}){likely};\n{store}{inner}{name} = {var};\n")
+        };
+        let block = format!(
+            "{ind}if ((uint32_t){var} != 0) {{\n{body}{ind}}} else {{\n{inner}{name} = 0;\n{ind}}}\n"
+        );
+        let use_re = Regex::new(&format!(r"\b{}\b", regex::escape(var))).unwrap();
+        let rest = use_re.replace_all(&out[end..], name.as_str()).into_owned();
+        out = format!("{}{}{}", &out[..start], block, rest);
+        let sep = if ty.ends_with('*') { "" } else { " " };
+        decls.push_str(&format!("    {ty}{sep}{name};\n"));
+    }
+    if decls.is_empty() {
+        return out;
+    }
+    let body = body_start(&out);
+    format!("{}{}{}", &out[..body], decls, &out[body..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,5 +765,20 @@ mod tests {
         );
         let lone = "    k(/*out r3*/ &v2) /* likely */;\n";
         assert_eq!(out_result(lone, false), "    v2 = k() /* likely */;\n");
+    }
+
+    #[test]
+    fn ctor_result_keeps_the_new_object() {
+        let text = "uint32_t f(uint32_t a1)\n{\n    uint32_t v2;\n\n    v2 = alloc(8);\n    if ((uint32_t)v2 != 0) {\n        fn_8263A510(v2, 18, a1);\n        *(uint32_u *)(uint32_t)v2 = (uint32_t)lbl_X;\n    } else {\n        v2 = 0;\n    }\n    use(v2);\n    return v2;\n}\n";
+        let out = ctor_result(text, true);
+        assert!(out.contains("    uint32_t p1;\n"));
+        assert!(out.contains("        p1 = fn_8263A510(v2, 18, a1);\n"));
+        assert!(out.contains("        p1 = 0;\n    }\n    use(p1);\n    return p1;\n"));
+        let out = ctor_result(text, false);
+        assert!(
+            out.contains(
+                "        *(uint32_u *)(uint32_t)v2 = (uint32_t)lbl_X;\n        p1 = v2;\n"
+            )
+        );
     }
 }

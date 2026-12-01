@@ -206,7 +206,7 @@ impl Project {
         let stem =
             src.file_stem().and_then(|s| s.to_str()).ok_or_else(|| anyhow!("bad source name"))?;
         std::fs::create_dir_all(&self.out)?;
-        let obj = self.out.join(format!("{stem}.obj"));
+        let obj = self.out.join(format!("{stem}.{}-{worker}.obj", std::process::id()));
         let tmp = self.tmp.join(format!("{}-{worker}", std::process::id()));
         std::fs::create_dir_all(&tmp)?;
         let _ = std::fs::remove_file(&obj);
@@ -346,7 +346,10 @@ fn check(project: &Project, args: &[String]) -> Result<i32> {
         all &= outcome.exact;
         crate::emit(&outcome.text);
     }
-    if !extra.iter().any(|(k, _)| k == "keep") {
+    if extra.iter().any(|(k, _)| k == "keep") {
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+        std::fs::rename(&obj, project.out.join(format!("{stem}.obj")))?;
+    } else {
         let _ = std::fs::remove_file(&obj);
     }
     Ok(if all { 0 } else { 1 })
@@ -422,6 +425,7 @@ fn report(project: &Project, args: &[String]) -> Result<i32> {
                                 .push((name.clone(), format!("{symbol}: {e:#}"))),
                         }
                     }
+                    let _ = std::fs::remove_file(&obj);
                 }
             });
         }
